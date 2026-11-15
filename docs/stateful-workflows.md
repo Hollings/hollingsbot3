@@ -38,6 +38,12 @@ affected flows; a periodic broad audit can use parallel reviewers when requested
 
 ## Scope and limits
 
+Replicate prediction responses may contain `version: null`. The image client
+normalizes this unavailable metadata before SDK validation on create and polling;
+it never resubmits the paid POST to recover a parsing error. Other schema errors
+mean outcome unknown and must not launch a paid fallback. Regression tests use
+the real SDK with a fake HTTP transport and assert one POST across polling.
+
 Image requests from the same user may run concurrently, subject to worker capacity.
 A slow provider previously held the user's lock across generation and delivery,
 silently blocking their next request even after redeeming credits. Short SQLite

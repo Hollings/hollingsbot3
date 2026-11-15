@@ -14,6 +14,8 @@ import aiohttp
 import httpx
 import replicate
 from PIL import Image
+from pydantic import ValidationError
+from pydantic.v1 import ValidationError as LegacyValidationError
 from replicate.exceptions import ModelError, ReplicateError
 
 from hollingsbot.utils.celery_utils import RemoteOutcomeUnknown
@@ -22,6 +24,32 @@ from .base import ImageGenerationError, ImageGeneratorAPI
 
 # Maximum dimension for gpt-image edit input images
 _MAX_GPT_IMAGE_DIMENSION = 1024
+
+
+class _PredictionCompatibleClient(replicate.Client):
+    """Accept unversioned official predictions without retrying their creation.
+
+    Replicate can return version=null, but the SDK's Prediction requires str.
+    Normalize only that metadata field, before SDK validation, on create/poll.
+    Empty string means unavailable; never substitute an invented version ID.
+    """
+
+    async def _async_request(self, method: str, path: str, **kwargs) -> httpx.Response:
+        response = await super()._async_request(method, path, **kwargs)
+        if "/predictions" not in path:
+            return response
+        data = response.json()
+        if (
+            isinstance(data, dict)
+            and data.get("id")
+            and "status" in data
+            and "version" in data
+            and data["version"] is None
+        ):
+            data["version"] = ""
+            headers = {k: v for k, v in response.headers.items() if k not in {"content-length", "content-encoding"}}
+            return httpx.Response(response.status_code, headers=headers, json=data, request=response.request)
+        return response
 
 
 def _scale_image_to_max_dimension(image_bytes: bytes, max_dim: int) -> bytes:
@@ -77,7 +105,7 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
         self._log = logging.getLogger(__name__)
         if not self.api_token:
             raise RuntimeError("REPLICATE_API_TOKEN is required. Pass it explicitly or set the environment variable.")
-        self._client = replicate.Client(api_token=self.api_token)
+        self._client = _PredictionCompatibleClient(api_token=self.api_token)
         self._session: aiohttp.ClientSession | None = None
 
     async def __aenter__(self) -> ReplicateImageGenerator:  # type: ignore[override]
@@ -107,7 +135,7 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
     async def _run_model(self, inputs: dict[str, Any]) -> Any:
         try:
             return await self._client.async_run(self.model, input=inputs)
-        except (httpx.TransportError, asyncio.TimeoutError) as exc:
+        except (httpx.TransportError, asyncio.TimeoutError, ValidationError, LegacyValidationError) as exc:
             raise RemoteOutcomeUnknown("Could not confirm the Replicate prediction outcome.") from exc
         except ReplicateError as exc:
             if exc.status is None or exc.status == 408 or exc.status >= 500:
