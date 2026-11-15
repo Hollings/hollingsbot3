@@ -450,8 +450,13 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
             await self._normalise_output(raw_output)
         return results
 
-    @staticmethod
-    async def _read_file_output(data: Any) -> bytes:
+    async def _read_file_output(self, data: Any) -> bytes:
+        # SDK FileOutput.aread reuses the API-authenticated client. Signed
+        # storage URLs authenticate via their query string; adding Authorization
+        # makes R2 reject them with HTTP 400 and leaks API credentials to storage.
+        url = getattr(data, "url", None)
+        if isinstance(url, str) and url.startswith(("https://", "http://")):
+            return await self._download(url)
         try:
             return await data.aread()
         except (httpx.HTTPError, aiohttp.ClientError, ConnectionError, asyncio.TimeoutError) as exc:

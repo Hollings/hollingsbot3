@@ -1,9 +1,41 @@
 import httpx
 import pytest
+from aiohttp import web
+from replicate.helpers import FileOutput
 
 from hollingsbot.image_generators.base import ImageGenerationError
 from hollingsbot.image_generators.replicate_api import ReplicateImageGenerator, _PredictionCompatibleClient
 from hollingsbot.utils.celery_utils import RemoteOutcomeUnknown
+
+
+async def test_signed_file_download_does_not_send_api_credentials():
+    requests = []
+
+    async def output(request):
+        requests.append(request)
+        if "Authorization" in request.headers:
+            return web.Response(status=400, text="Multiple authentication methods")
+        assert request.query["X-Amz-Signature"] == "test-signature"
+        return web.Response(body=b"finished-image", content_type="image/webp")
+
+    app = web.Application()
+    app.router.add_get("/image", output)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    gen = ReplicateImageGenerator(api_token="test-secret")
+    file = FileOutput(f"http://127.0.0.1:{port}/image?X-Amz-Signature=test-signature", gen._client)
+    try:
+        # Exercise the SDK FileOutput branch used by the real prediction response.
+        assert await gen._collect_all([file]) == [b"finished-image"]
+        assert len(requests) == 1
+        assert "Authorization" not in requests[0].headers
+        assert await gen._read_file_output(FileOutput("data:image/png;base64,YWJj", gen._client)) == b"abc"
+    finally:
+        await gen.aclose()
+        await runner.cleanup()
 
 
 @pytest.mark.parametrize("version", [None, "existing-version"])

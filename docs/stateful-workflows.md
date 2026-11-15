@@ -43,6 +43,9 @@ normalizes this unavailable metadata before SDK validation on create and polling
 it never resubmits the paid POST to recover a parsing error. Other schema errors
 mean outcome unknown and must not launch a paid fallback. Regression tests use
 the real SDK with a fake HTTP transport and assert one POST across polling.
+Signed output URLs are fetched with an unauthenticated download client, not the
+SDK API client: an Authorization header conflicts with R2 query signatures.
+Retrying a download must never resubmit the image generation.
 
 Image requests from the same user may run concurrently, subject to worker capacity.
 A slow provider previously held the user's lock across generation and delivery,
