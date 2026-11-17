@@ -24,6 +24,7 @@ from .base import ImageGenerationError, ImageGeneratorAPI
 
 # Maximum dimension for gpt-image edit input images
 _MAX_GPT_IMAGE_DIMENSION = 1024
+_UNEXPECTED_ERROR_RETRY_DELAYS = (2.0, 5.0)
 
 
 class _PredictionCompatibleClient(replicate.Client):
@@ -35,7 +36,29 @@ class _PredictionCompatibleClient(replicate.Client):
     """
 
     async def _async_request(self, method: str, path: str, **kwargs) -> httpx.Response:
-        response = await super()._async_request(method, path, **kwargs)
+        for attempt in range(len(_UNEXPECTED_ERROR_RETRY_DELAYS) + 1):
+            try:
+                response = await super()._async_request(method, path, **kwargs)
+                break
+            except ReplicateError as exc:
+                # Retry only this explicit creation error, not an entire run:
+                # polling/output failures must never create another prediction.
+                retryable = (
+                    method == "POST"
+                    and path.endswith("/predictions")
+                    and exc.status == 500
+                    and (exc.detail or "").strip().lower().rstrip(".")
+                    in {"an unexpected error occurred", "an unexpected error ocurred"}
+                )
+                if not retryable or attempt == len(_UNEXPECTED_ERROR_RETRY_DELAYS):
+                    raise
+                delay = _UNEXPECTED_ERROR_RETRY_DELAYS[attempt]
+                logging.getLogger(__name__).warning(
+                    "Replicate prediction creation returned unexpected HTTP 500; retry %s in %.1fs",
+                    attempt + 1,
+                    delay,
+                )
+                await asyncio.sleep(delay)
         if "/predictions" not in path:
             return response
         data = response.json()

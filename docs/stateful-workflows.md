@@ -47,6 +47,15 @@ Signed output URLs are fetched with an unauthenticated download client, not the
 SDK API client: an Authorization header conflicts with R2 query signatures.
 Retrying a download must never resubmit the image generation.
 
+Prediction creation explicitly retries HTTP 500 with the detail "An unexpected
+error occurred" (including the provider's "ocurred" typo), at most twice after
+2 and 5 seconds. This user-requested policy accepts possible duplicate provider
+work: a 500 does not guarantee the first submission had no effect. Retry the
+creation HTTP call only, never a whole run after polling or output failure.
+Cancellation interrupts backoff; exhausted retries remain outcome unknown, with
+no paid fallback. Transport failures, timeouts, moderation and other errors do
+not use this retry policy. Tests assert submission counts and cancellation.
+
 Image requests from the same user may run concurrently, subject to worker capacity.
 A slow provider previously held the user's lock across generation and delivery,
 silently blocking their next request even after redeeming credits. Short SQLite

@@ -1,11 +1,94 @@
+import asyncio
+
 import httpx
 import pytest
 from aiohttp import web
 from replicate.helpers import FileOutput
 
+from hollingsbot.image_generators import replicate_api
 from hollingsbot.image_generators.base import ImageGenerationError
 from hollingsbot.image_generators.replicate_api import ReplicateImageGenerator, _PredictionCompatibleClient
 from hollingsbot.utils.celery_utils import RemoteOutcomeUnknown
+
+
+@pytest.mark.parametrize("failures", [1, 2, 3])
+async def test_unexpected_creation_error_retries_are_bounded(monkeypatch, failures):
+    monkeypatch.setattr(replicate_api, "_UNEXPECTED_ERROR_RETRY_DELAYS", (0, 0))
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) <= failures:
+            return httpx.Response(500, json={"detail": "An unexpected error ocurred"})
+        return httpx.Response(
+            201,
+            json={
+                "id": "prediction-1",
+                "model": "openai/gpt-image-2.6-flare",
+                "version": None,
+                "status": "succeeded",
+                "output": ["finished-image"],
+            },
+        )
+
+    client = _PredictionCompatibleClient(api_token="fake", transport=httpx.MockTransport(respond))
+    gen = ReplicateImageGenerator(api_token="fake")
+    gen._client = client
+    try:
+        if failures == 3:
+            with pytest.raises(RemoteOutcomeUnknown):
+                await gen._run_model({"prompt": "test"})
+        else:
+            assert await gen._run_model({"prompt": "test"}) == ["finished-image"]
+        assert len(requests) == min(failures + 1, 3)
+        assert all(r.content == requests[0].content for r in requests)
+    finally:
+        await client._async_client.aclose()
+
+
+@pytest.mark.parametrize("failure", ["timeout", "moderation", "other500"])
+async def test_other_creation_failures_are_not_retried(failure):
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        if failure == "timeout":
+            raise httpx.ReadTimeout("uncertain", request=request)
+        return httpx.Response(400 if failure == "moderation" else 500, json={"detail": failure})
+
+    client = _PredictionCompatibleClient(api_token="fake", transport=httpx.MockTransport(respond))
+    gen = ReplicateImageGenerator(api_token="fake")
+    gen._client = client
+    try:
+        with pytest.raises(ImageGenerationError if failure == "moderation" else RemoteOutcomeUnknown):
+            await gen._run_model({"prompt": "test"})
+        assert len(calls) == 1
+    finally:
+        await client._async_client.aclose()
+
+
+async def test_cancellation_during_backoff_stops_submission(monkeypatch):
+    monkeypatch.setattr(replicate_api, "_UNEXPECTED_ERROR_RETRY_DELAYS", (60, 60))
+    started = asyncio.Event()
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        started.set()
+        return httpx.Response(500, json={"detail": "An unexpected error occurred"})
+
+    client = _PredictionCompatibleClient(api_token="fake", transport=httpx.MockTransport(respond))
+    task = asyncio.create_task(client.async_run("openai/gpt-image-2.6-flare", input={"prompt": "test"}))
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(calls) == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await client._async_client.aclose()
 
 
 async def test_signed_file_download_does_not_send_api_credentials():
