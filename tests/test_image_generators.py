@@ -44,6 +44,42 @@ def _replicate_token(monkeypatch):
     monkeypatch.setenv("REPLICATE_API_TOKEN", TOKEN)
 
 
+@pytest.mark.parametrize("method", ["generate", "generate_many"])
+@pytest.mark.parametrize("with_reference", [False, True])
+async def test_flux31_command_payload_and_reference_cleanup(method, with_reference):
+    from hollingsbot.cogs.image_gen_cog import spec_from_dict
+
+    config = Path(__file__).parents[1] / "src/hollingsbot/image_gen_config.json"
+    spec = spec_from_dict(json.loads(config.read_text())["$$"])
+    assert spec.price_per_image == 0.06
+    gen = get_image_generator(spec.api, spec.model, quality=spec.quality, model_options=spec.model_options)
+    reference = _png_bytes(256, 256)
+    handles = []
+    calls = []
+
+    async def run(model, input):
+        calls.append(model)
+        assert model == "black-forest-labs/flux-3.1-image"
+        assert input["mode"] == "quality"
+        assert input["resolution"] == "2k"
+        assert input["safety_tolerance"] == 4
+        assert "disable_safety_checker" not in input
+        assert "image_input" not in input
+        if with_reference:
+            handles.extend(input["images"])
+            assert len(handles) == 1
+            assert handles[0].read() == reference
+        else:
+            assert "images" not in input
+        return [b"generated"]
+
+    gen._client.async_run = run
+    result = await getattr(gen, method)("make it blue", image_input=[reference] if with_reference else None)
+    assert result == (b"generated" if method == "generate" else [b"generated"])
+    assert len(calls) == 1
+    assert all(handle.closed for handle in handles)
+
+
 def _png_bytes(width: int, height: int, mode: str = "RGB") -> bytes:
     img = Image.new(mode, (width, height), "white")
     buf = io.BytesIO()
@@ -137,7 +173,8 @@ class TestModelCapabilityFlags:
     @pytest.mark.parametrize(
         "model,expected",
         [
-            ("black-forest-labs/flux-3-image", True),
+            ("black-forest-labs/flux-3-image", False),
+            ("black-forest-labs/flux-3.1-image", False),
             ("some/flux-thing", True),
             ("openai/gpt-image-2", False),
             ("bytedance/seedream-4.5", False),

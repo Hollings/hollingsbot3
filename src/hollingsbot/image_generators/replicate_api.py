@@ -144,6 +144,8 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
 
     def _supports_disable_safety(self) -> bool:
         m = self.model.lower()
+        if self._is_flux3():
+            return False  # FLUX 3 uses safety_tolerance, not this legacy toggle.
         # Safety toggle is known for many FLUX models; avoid sending elsewhere.
         return ("black-forest-labs/" in m) or ("flux" in m)
 
@@ -151,11 +153,20 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
         m = self.model.lower()
         return ("bytedance/seedream-4" in m) or ("seedream-4" in m)
 
+    def _is_flux3(self) -> bool:
+        return self.model.lower().split(":", 1)[0] in {
+            "black-forest-labs/flux-3-image",
+            "black-forest-labs/flux-3.1-image",
+        }
+
     def _is_gpt_image(self) -> bool:
         m = self.model.lower()
         return "openai/gpt-image" in m or "gpt-image-1" in m
 
     async def _run_model(self, inputs: dict[str, Any]) -> Any:
+        if self.model.lower().split(":", 1)[0] == "black-forest-labs/flux-3.1-image":
+            # Provider mode is independent of the bot's generate/edit mode.
+            inputs.setdefault("mode", "fast" if self.quality == "fast" else "quality")
         try:
             return await self._client.async_run(self.model, input=inputs)
         except (httpx.TransportError, asyncio.TimeoutError, ValidationError, LegacyValidationError) as exc:
@@ -236,7 +247,7 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
                         inputs["mask"] = mask_prepared[0] if mask_prepared else None
                     else:
                         # Standard edit mode with image_input array
-                        inputs["image_input"] = prepared
+                        inputs["images" if self._is_flux3() else "image_input"] = prepared
 
                     # Seedream has no output_format input
                     if output_format and not self._is_seedream():
@@ -440,7 +451,7 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
                     inputs["mask"] = mask_prepared[0] if mask_prepared else None
                 else:
                     # Standard edit mode with image_input array
-                    inputs["image_input"] = prepared
+                    inputs["images" if self._is_flux3() else "image_input"] = prepared
 
                 # Seedream has no output_format input
                 if output_format and not self._is_seedream():
