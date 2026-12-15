@@ -38,6 +38,11 @@ affected flows; a periodic broad audit can use parallel reviewers when requested
 
 ## Scope and limits
 
+Zoom-in targeting runs after request claim and budget reservation. Jev sees a
+padded preview, and only the native-resolution crop goes to the edit worker.
+An invalid location or cancelled lookup releases the hold through request
+cleanup. A replay cannot start a second lookup for the same Discord message.
+
 Replicate prediction responses may contain `version: null`. The image client
 normalizes this unavailable metadata before SDK validation on create and polling;
 it never resubmits the paid POST to recover a parsing error. Other schema errors

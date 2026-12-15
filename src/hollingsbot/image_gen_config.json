@@ -84,6 +84,16 @@
     "mode": "edit",
     "price_per_image": 0.20
   },
+  "zoom in": {
+    "api": "replicate",
+    "model": "openai/gpt-image-2.6-sunburst",
+    "mode": "edit",
+    "zoom_in": true,
+    "aspect_ratio": "1:1",
+    "quality": "medium",
+    "price_per_image": 0.04,
+    "default_prompt": "the most interesting detail of the main subject"
+  },
   "zoom out": {
     "api": "replicate",
     "model": "openai/gpt-image-2.6-sunburst",

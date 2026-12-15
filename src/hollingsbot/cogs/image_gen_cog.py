@@ -37,6 +37,7 @@ from hollingsbot import prompt_db
 from hollingsbot.caption import add_caption
 from hollingsbot.cost_tracking import CostTracker, validate_amount
 from hollingsbot.image_prompt_rewriter import rewrite_image_prompts
+from hollingsbot.jev.zoom import zoom_crop
 from hollingsbot.prompt_db import bulk_add_prompts, init_db
 from hollingsbot.settings import parse_id_set
 from hollingsbot.tasks import generate_image  # celery task
@@ -163,6 +164,7 @@ class GeneratorSpec:
     api: str
     model: str
     mode: str = "generate"  # "generate", "edit", or "outpaint"
+    zoom_in: bool = False
     rewrite_prompt: bool = False
     price_per_image: float | None = None
     quality: str = "medium"  # For OpenAI: "low", "medium", "high"
@@ -179,7 +181,17 @@ class _ImageRequestProgress:
 
 
 _SPEC_KNOWN_KEYS = frozenset(
-    {"api", "model", "mode", "rewrite_prompt", "price_per_image", "quality", "aspect_ratio", "default_prompt"}
+    {
+        "api",
+        "model",
+        "mode",
+        "rewrite_prompt",
+        "price_per_image",
+        "quality",
+        "aspect_ratio",
+        "default_prompt",
+        "zoom_in",
+    }
 )
 
 
@@ -557,7 +569,12 @@ class ImageGenCog(commands.Cog):
         for prefix in sorted(self._prefix_map, key=len, reverse=True):
             if content_l.startswith(prefix.lower()):
                 spec = self._prefix_map[prefix]
-                return content[len(prefix) :].lstrip(), spec
+                suffix = content[len(prefix) :]
+                if spec.zoom_in:
+                    if suffix and not (suffix[0].isspace() or suffix.startswith(":")):
+                        return None
+                    suffix = re.sub(r"^\s*:?\s*(?:on\b\s*)?", "", suffix, flags=re.I)
+                return suffix.lstrip(), spec
         return None
 
     async def _generate_outpaint_prompt(self, image_bytes: bytes) -> str:
@@ -1187,7 +1204,7 @@ class ImageGenCog(commands.Cog):
             raw_prompt = "placeholder"
 
         # Expand prompt list syntax
-        prompts = self._expand_prompt_list(raw_prompt)
+        prompts = [raw_prompt] if spec.zoom_in else self._expand_prompt_list(raw_prompt)
 
         # Collect images for edit/outpaint modes
         is_edit_mode = spec.mode == "edit"
@@ -1210,7 +1227,9 @@ class ImageGenCog(commands.Cog):
             await self._react(message, FAILURE)
             await self._send_error_message(
                 message,
-                "No images found to edit. Reply to a message with an image or attach an image with your `edit:` prompt.",
+                "Attach an image or reply to one with `zoom in`."
+                if spec.zoom_in
+                else "No images found to edit. Reply to a message with an image or attach an image with your `edit:` prompt.",
             )
             return
 
@@ -1265,6 +1284,22 @@ class ImageGenCog(commands.Cog):
             return
 
         original_prompts = prompts
+        if spec.zoom_in:
+            try:
+                crop = await zoom_crop(all_edit_images[0], raw_prompt)
+            except Exception:
+                _log.warning("Zoom targeting failed for %s", message.id, exc_info=True)
+                await self._react(message, FAILURE)
+                await self._send_error_message(
+                    message, "I couldn't locate that detail. Try another image or description."
+                )
+                return
+            all_edit_images = [crop]
+            prompts = [
+                "Enhance this crop into a sharp, full-resolution close-up. Preserve its exact framing, "
+                "colors, shapes, lighting and style. Restore fine detail without zooming out or adding objects. "
+                f"Focus: {raw_prompt}"
+            ]
         if spec.rewrite_prompt and not (do_edit or do_outpaint or is_gif):
             prompts = await rewrite_image_prompts(prompts)
 

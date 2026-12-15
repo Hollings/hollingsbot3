@@ -212,3 +212,53 @@ async def test_acknowledged_variant_is_settled_before_next_send_and_replay_is_ig
     assert cog._cost_tracker.get_history(1)[0]["generation_count"] == 1
     cog._execute_generation_tasks.assert_awaited_once()
     assert msg.channel.send.await_count == 2
+
+
+@pytest.mark.parametrize("command", ["zoom in on the dogs nose", "zoom in"])
+async def test_zoom_targets_original_once_and_sends_only_crop(cog, monkeypatch, command):
+    cog._cfg_path = images._DEFAULT_CONFIG_PATH
+    prompt, spec = cog._split_prompt(command)
+    assert cog._split_prompt("zoom into") is None
+    source = Image.new("RGB", (1024, 512), "red")
+    source.paste("blue", (718, 78, 818, 178))
+    data = BytesIO()
+    source.save(data, "PNG")
+    cog._collect_images_for_editing = AsyncMock(return_value=([data.getvalue(), b"other"], None))
+    cog._react = AsyncMock()
+    cog._get_thematic_emoji = AsyncMock(return_value=images.THINKING)
+    cog._execute_generation_tasks = AsyncMock(return_value=[("enhance", [b"result"])])
+    cog._prepare_discord_files = Mock(return_value=[Mock()])
+    client = AsyncMock()
+    client.ask.return_value = {"target": {"box": {"left": 0.7, "right": 0.8, "top": 0.35, "bottom": 0.4}}}
+    monkeypatch.setattr("hollingsbot.jev.zoom.DecisionsClient", lambda **kw: client)
+    msg = message()
+    await cog._generate_for_user(msg, prompt, spec)
+    await cog._generate_for_user(msg, prompt, spec)
+    client.ask.assert_awaited_once()
+    detail = client.ask.await_args.args[0]["detail"]
+    assert detail == ("the dogs nose" if prompt else spec.default_prompt)
+    args = cog._execute_generation_tasks.await_args.args
+    assert detail in args[1][0]
+    (crop,) = args[4]
+    with Image.open(BytesIO(crop)) as result:
+        assert result.size == (100, 100)
+        assert result.getcolors() == [(10000, (0, 0, 255, 255))]
+    assert cog._cost_tracker.get_history(1)[0]["total_cost"] == pytest.approx(0.04)
+
+
+async def test_zoom_invalid_location_releases_budget(cog, monkeypatch):
+    cog._cfg_path = images._DEFAULT_CONFIG_PATH
+    prompt, spec = cog._split_prompt("zoom in")
+    data = BytesIO()
+    Image.new("RGB", (300, 100)).save(data, "PNG")
+    cog._collect_images_for_editing = AsyncMock(return_value=([data.getvalue()], None))
+    cog._react = AsyncMock()
+    cog._send_error_message = AsyncMock()
+    cog._execute_generation_tasks = AsyncMock()
+    client = AsyncMock()
+    client.ask.return_value = {"target": {"box": {"left": 0, "right": 0.1, "top": 0, "bottom": 0.1}}}
+    monkeypatch.setattr("hollingsbot.jev.zoom.DecisionsClient", lambda **kw: client)
+    await cog._generate_for_user(message(), prompt, spec)
+    cog._execute_generation_tasks.assert_not_awaited()
+    cog._send_error_message.assert_awaited_once()
+    assert cog._cost_tracker.can_afford(1, cog._daily_free_budget)[0]

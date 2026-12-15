@@ -31,11 +31,18 @@ def prepare_image(data_url: str) -> str | None:
             if original.width * original.height > 20_000_000:
                 return None
             image = ImageOps.exif_transpose(original).convert("RGBA")
-            image.thumbnail((512, 512), Image.Resampling.LANCZOS)
-            canvas = Image.new("RGB", (512, 512), "white")
-            canvas.paste(image, ((512 - image.width) // 2, (512 - image.height) // 2), image)
-            output = io.BytesIO()
-            canvas.save(output, "JPEG", quality=80)
-        return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+            return preview(image)[0]
     except (ValueError, OSError, binascii.Error, Image.DecompressionBombError):
         return None
+
+
+def preview(image: Image.Image) -> tuple[str, tuple[int, int, int, int]]:
+    """Return Jev's JPEG and the source content rectangle (x, y, width, height)."""
+    thumb = image.copy()
+    thumb.thumbnail((512, 512), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (512, 512), "white")
+    x, y = (512 - thumb.width) // 2, (512 - thumb.height) // 2
+    canvas.paste(thumb, (x, y), thumb)
+    output = io.BytesIO()
+    canvas.save(output, "JPEG", quality=80)
+    return "data:image/jpeg;base64," + base64.b64encode(output.getvalue()).decode("ascii"), (x, y, *thumb.size)

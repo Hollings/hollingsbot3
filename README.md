@@ -278,6 +278,7 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 **Key Features**:
 - **Prefix-based routing** - Different prefixes → different generators via `image_gen_config.json`
 - **Image editing** - Send `edit: prompt` with image attachment/reply to modify images
+- **Close-ups** - Reply to an image or attach one with `zoom in on the dog's nose`. Bare `zoom in` lets Jev pick an interesting detail. The editor enhances a 100×100 crop of the first image, so fine details are reconstructed.
 - **Outpainting** - Send `zoom out` command to expand image context (uses LLM to generate descriptive prompt)
 - **Prompt expansion** - `<a, b, c>` syntax generates multiple images
 - **Seed parsing** - `{seed} prompt` syntax for reproducibility
