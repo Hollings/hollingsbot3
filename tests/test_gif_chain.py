@@ -65,3 +65,37 @@ def test_mismatched_source_is_an_ordinary_cut():
         ]
     )
     assert len(frames) == 2
+
+
+def test_zoom_keeps_single_moving_landmark_in_both_directions():
+    from PIL import ImageDraw
+
+    from hollingsbot.cogs.gif_chain import _zoom_frames
+
+    wide = Image.new("RGB", (400, 400))
+    ImageDraw.Draw(wide).rectangle((310, 20, 319, 29), fill="white")
+    close = wide.crop((300, 0, 400, 100)).resize(wide.size, Image.Resampling.NEAREST)
+    args = (wide, close, (300, 0, 400, 100), close.size, 12)
+    forward = list(_zoom_frames(*args, False))
+    backward = list(_zoom_frames(*args, True))
+    for frame, back in zip(forward, reversed(backward), strict=True):
+        assert frame.tobytes() == back.tobytes()
+        # A stationary crossfade creates a second landmark far from the moving one.
+        bounds = frame.convert("L").point(lambda v: 255 if v > 40 else 0).getbbox()
+        assert bounds is not None
+        assert bounds[2] - bounds[0] <= 46
+        assert bounds[3] - bounds[1] <= 46
+
+
+def test_pullback_finds_displaced_source():
+    from PIL import ImageDraw
+
+    from hollingsbot.cogs.gif_chain import _align_crop
+
+    wide = Image.new("RGB", (400, 400), "white")
+    draw = ImageDraw.Draw(wide)
+    draw.ellipse((150, 90, 290, 215), fill="black")
+    draw.rectangle((145, 215, 185, 265), fill="gray")
+    close = wide.crop((130, 70, 330, 270))
+    box = _align_crop(wide, close, (100, 100, 300, 300), True)
+    assert max(abs(a - b) for a, b in zip(box, (130, 70, 330, 270), strict=True)) <= 5

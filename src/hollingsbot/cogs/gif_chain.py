@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 import discord
 from discord.ext import commands
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageStat
 
 from hollingsbot.settings import parse_id_set
 
@@ -91,26 +91,87 @@ def _transition(item: ChainImage, previous: ChainImage, size: tuple[int, int]):
     return None
 
 
-def _zoom_frames(wide, close, box, close_size, count, reverse):
-    """Interpolate between the full canvas and the crop, blending in reconstructed detail."""
-    w, h = wide.size
+def _align_crop(wide, close, box, reverse):
+    """Refine translation and scale only when the thumbnails agree convincingly."""
     left, top, right, bottom = box
+    width, height = right - left, bottom - top
+    reference = close.convert("L").resize((24, 24), Image.Resampling.BOX)
+    if ImageStat.Stat(reference).stddev[0] < 12:
+        return box
+    gray = wide.convert("L")
+    # Compare at the same spatial frequency even when the source is very large.
+    gray = gray.filter(ImageFilter.GaussianBlur(max(width, height) / 60))
+
+    def score(candidate):
+        x, y, r, b = candidate
+        sample = gray.transform((24, 24), Image.Transform.EXTENT, (x, y, r, b), Image.Resampling.BILINEAR)
+        return ImageStat.Stat(ImageChops.difference(sample, reference)).mean[0]
+
+    baseline = best = score(box)
+    result = box
+    if baseline < 3:
+        return box
+    for step in (0.10, 0.04, 0.015) if reverse else (0.04, 0.015):
+        x, y, r, b = result
+        for dx in range(-2, 3):
+            for dy in range(-2, 3):
+                for ds in range(-2, 3):
+                    candidate = (
+                        x + (dx - ds / 2) * width * step,
+                        y + (dy - ds / 2) * height * step,
+                        r + (dx + ds / 2) * width * step,
+                        b + (dy + ds / 2) * height * step,
+                    )
+                    if candidate[0] < 0 or candidate[1] < 0 or candidate[2] > wide.width or candidate[3] > wide.height:
+                        continue
+                    error = score(candidate)
+                    if error < best:
+                        best, result = error, candidate
+    return result if best < min(32, baseline * 0.85) else box
+
+
+def _zoom_frames(wide, close, box, close_size, count, reverse):
+    """Project both images through one camera, replacing detail inside the moving crop."""
+    w, h = wide.size
+    cw, ch = close_size
+    cx, cy = (w - cw) // 2, (h - ch) // 2
+    detail = close.crop((cx, cy, cx + cw, cy + ch))
+    left, top, right, bottom = _align_crop(wide, detail, box, reverse)
+    sx, sy = (right - left) / cw, (bottom - top) / ch
+    mask = Image.new("L", detail.size)
+    inset = min(cw, ch) // 14
+    ImageDraw.Draw(mask).rectangle((inset, inset, cw - inset - 1, ch - inset - 1), fill=255)
+    mask = mask.filter(ImageFilter.GaussianBlur(inset / 2))
     for step in range(1, count + 1):
-        t = step / (count + 1)
-        if reverse:
-            t = 1 - t
+        t = (count + 1 - step if reverse else step) / (count + 1)
         t = t * t * (3 - 2 * t)
-        # Exponential scale gives constant perceived zoom speed before easing.
-        ratio = max((right - left) / close_size[0], (bottom - top) / close_size[1])
+        ratio = max(sx, sy)
         scale = ratio**t
         progress = (1 - scale) / (1 - ratio) if abs(1 - ratio) > 1e-6 else t
-        offset_x = progress * (left + right - w * ratio) / 2
-        offset_y = progress * (top + bottom - h * ratio) / 2
-        frame = wide.transform(
-            (w, h), Image.Transform.AFFINE, (scale, 0, offset_x, 0, scale, offset_y), Image.Resampling.BICUBIC
-        )
-        if t > 0.65:
-            frame = Image.blend(frame, close, (t - 0.65) / 0.35)
+        ox = progress * ((left + right) / 2 - (cx + cw / 2) * ratio)
+        oy = progress * ((top + bottom) / 2 - (cy + ch / 2) * ratio)
+        frame = wide.transform((w, h), Image.Transform.AFFINE, (scale, 0, ox, 0, scale, oy), Image.Resampling.BICUBIC)
+        # Introduce the generated detail while it is still small. Its edges
+        # follow the original crop until the final frame, even on a pullback.
+        opacity = min(1, t / 0.5)
+        opacity = opacity * opacity * (3 - 2 * opacity)
+        transform = (scale / sx, 0, (ox - left) / sx, 0, scale / sy, (oy - top) / sy)
+        # Prefilter before minification. An affine sample on its own skips
+        # fine lines as they move across the output pixel grid.
+        pw = min(cw, max(1, round(cw * sx / scale)))
+        ph = min(ch, max(1, round(ch * sy / scale)))
+        filtered = detail.resize((pw, ph), Image.Resampling.LANCZOS)
+        projection = (scale / sx * pw / cw, 0, transform[2] * pw / cw, 0, scale / sy * ph / ch, transform[5] * ph / ch)
+        overlay = filtered.transform((w, h), Image.Transform.AFFINE, projection, Image.Resampling.BICUBIC)
+        edge = max(0, (t - 0.8) / 0.2)
+        matte = mask.point(lambda v, a=opacity, e=edge: round(a * (v + (255 - v) * e)))
+        alpha = matte.transform((w, h), Image.Transform.AFFINE, transform, Image.Resampling.BILINEAR)
+        frame.paste(overlay, mask=alpha)
+        if edge and (cw, ch) != (w, h):
+            # Fade only the letterbox, never a stationary copy of the subject.
+            bars = Image.new("L", (w, h), round(255 * edge))
+            bars.paste(0, (cx, cy, cx + cw, cy + ch))
+            frame.paste((0, 0, 0), (0, 0, w, h), bars)
         frame.info["duration"] = max(40, round(700 / (count + 1) / 10) * 10)
         yield frame
 
