@@ -239,6 +239,8 @@ async def test_zoom_targets_original_once_and_sends_only_crop(cog, monkeypatch, 
     assert detail == ("the dogs nose" if prompt else spec.default_prompt)
     args = cog._execute_generation_tasks.await_args.args
     assert detail in args[1][0]
+    assert cog._build_filename(detail, args[2], 42).startswith("zoom1_")
+    assert "_in_718_78_100_" in cog._build_filename(detail, args[2], 42)
     (crop,) = args[4]
     with Image.open(BytesIO(crop)) as result:
         assert result.size == (100, 100)

@@ -42,6 +42,9 @@ Zoom-in targeting runs after request claim and budget reservation. Jev sees a
 padded preview, and only the native-resolution crop goes to the edit worker.
 An invalid location or cancelled lookup releases the hold through request
 cleanup. A replay cannot start a second lookup for the same Discord message.
+The delivered attachment filename carries the zoom direction, source digest
+and optional crop coordinates. GIF assembly reads these without a second
+write or provider request. A mismatched source falls back to an ordinary cut.
 
 Replicate prediction responses may contain `version: null`. The image client
 normalizes this unavailable metadata before SDK validation on create and polling;

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -165,6 +166,7 @@ class GeneratorSpec:
     model: str
     mode: str = "generate"  # "generate", "edit", or "outpaint"
     zoom_in: bool = False
+    zoom_tag: str = ""  # Per-request attachment metadata, never a provider option.
     rewrite_prompt: bool = False
     price_per_image: float | None = None
     quality: str = "medium"  # For OpenAI: "low", "medium", "high"
@@ -574,6 +576,8 @@ class ImageGenCog(commands.Cog):
                     if suffix and not (suffix[0].isspace() or suffix.startswith(":")):
                         return None
                     suffix = re.sub(r"^\s*:?\s*(?:on\b\s*)?", "", suffix, flags=re.I)
+                if prefix.lower() == "zoom out":
+                    spec = replace(spec, zoom_tag="out")
                 return suffix.lstrip(), spec
         return None
 
@@ -709,7 +713,7 @@ class ImageGenCog(commands.Cog):
             snippet = snippet[:max_len].rstrip("_")
         api_model = f"{spec.api}-{spec.model}".replace("/", "-")
         seed_part = str(seed) if seed is not None else "rand"
-        return f"{snippet}_{api_model}_seed_{seed_part}.png".lower()
+        return f"{spec.zoom_tag}{snippet}_{api_model}_seed_{seed_part}.png".lower()
 
     def _parse_seed_from_prompt(self, raw_prompt: str) -> tuple[str, int]:
         """
@@ -1284,9 +1288,11 @@ class ImageGenCog(commands.Cog):
             return
 
         original_prompts = prompts
+        if spec.zoom_in or spec.zoom_tag:
+            source_digest = hashlib.sha256(all_edit_images[0]).hexdigest()[:16]
         if spec.zoom_in:
             try:
-                crop = await zoom_crop(all_edit_images[0], raw_prompt)
+                crop, (x, y, side) = await zoom_crop(all_edit_images[0], raw_prompt)
             except Exception:
                 _log.warning("Zoom targeting failed for %s", message.id, exc_info=True)
                 await self._react(message, FAILURE)
@@ -1294,12 +1300,15 @@ class ImageGenCog(commands.Cog):
                     message, "I couldn't locate that detail. Try another image or description."
                 )
                 return
+            spec = replace(spec, zoom_tag=f"in_{x}_{y}_{side}")
             all_edit_images = [crop]
             prompts = [
                 "Enhance this crop into a sharp, full-resolution close-up. Preserve its exact framing, "
                 "colors, shapes, lighting and style. Restore fine detail without zooming out or adding objects. "
                 f"Focus: {raw_prompt}"
             ]
+        if spec.zoom_tag:
+            spec = replace(spec, zoom_tag=f"zoom1_{source_digest}_{spec.zoom_tag}_")
         if spec.rewrite_prompt and not (do_edit or do_outpaint or is_gif):
             prompts = await rewrite_image_prompts(prompts)
 

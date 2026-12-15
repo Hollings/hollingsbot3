@@ -19,7 +19,7 @@ def _open(data: bytes):
         return image, preview(image)
 
 
-async def zoom_crop(data: bytes, target: str) -> bytes:
+async def zoom_crop(data: bytes, target: str) -> tuple[bytes, tuple[int, int, int]]:
     image, (url, (x, y, width, height)) = await asyncio.to_thread(_open, data)
     async with aclosing(DecisionsClient(timeout=12, retries=1)) as client:
         answers = await client.ask(
@@ -44,4 +44,4 @@ async def zoom_crop(data: bytes, target: str) -> bytes:
     y0 = max(0, min(image.height - side, round(cy * image.height - side / 2)))
     output = BytesIO()
     image.crop((x0, y0, x0 + side, y0 + side)).save(output, "PNG")
-    return output.getvalue()
+    return output.getvalue(), (x0, y0, side)

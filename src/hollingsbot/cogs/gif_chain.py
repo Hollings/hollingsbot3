@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import logging
 import os
+import re
+from dataclasses import dataclass
 
 import discord
 from discord.ext import commands
-from PIL import Image
+from PIL import Image, ImageOps
 
 from hollingsbot.settings import parse_id_set
 
@@ -58,6 +61,58 @@ def _is_image_attachment(attachment: discord.Attachment) -> bool:
     filename = attachment.filename.lower()
     image_extensions = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff")
     return filename.endswith(image_extensions)
+
+
+@dataclass(frozen=True)
+class ChainImage:
+    data: bytes
+    filename: str = ""
+    command: str = ""
+
+
+def _transition(item: ChainImage, previous: ChainImage, size: tuple[int, int]):
+    """Read the crop only when its source is the preceding attachment."""
+    match = re.match(r"zoom1_([a-f0-9]{16})_(out|in_(\d{1,6})_(\d{1,6})_(\d{1,3}))_", item.filename)
+    if match:
+        if hashlib.sha256(previous.data).hexdigest()[:16] != match[1]:
+            return None
+        if match[2] == "out":
+            return "out"
+        x, y, side = map(int, match.groups()[2:])
+        w, h = size
+        if 0 < side <= 100 and x + side <= w and y + side <= h:
+            return x / w, y / h, (x + side) / w, (y + side) / h
+        return None
+    # Older edits don't carry crop coordinates. Approximate a centered move.
+    if re.match(r"zoom out\b", item.command, re.I):
+        return "out"
+    if re.match(r"zoom in\b", item.command, re.I):
+        return (0.25, 0.25, 0.75, 0.75)
+    return None
+
+
+def _zoom_frames(wide, close, box, close_size, count, reverse):
+    """Interpolate between the full canvas and the crop, blending in reconstructed detail."""
+    w, h = wide.size
+    left, top, right, bottom = box
+    for step in range(1, count + 1):
+        t = step / (count + 1)
+        if reverse:
+            t = 1 - t
+        t = t * t * (3 - 2 * t)
+        # Exponential scale gives constant perceived zoom speed before easing.
+        ratio = max((right - left) / close_size[0], (bottom - top) / close_size[1])
+        scale = ratio**t
+        progress = (1 - scale) / (1 - ratio) if abs(1 - ratio) > 1e-6 else t
+        offset_x = progress * (left + right - w * ratio) / 2
+        offset_y = progress * (top + bottom - h * ratio) / 2
+        frame = wide.transform(
+            (w, h), Image.Transform.AFFINE, (scale, 0, offset_x, 0, scale, offset_y), Image.Resampling.BICUBIC
+        )
+        if t > 0.65:
+            frame = Image.blend(frame, close, (t - 0.65) / 0.35)
+        frame.info["duration"] = max(40, round(700 / (count + 1) / 10) * 10)
+        yield frame
 
 
 class GifReplyChainCog(commands.Cog):
@@ -226,7 +281,7 @@ class GifReplyChainCog(commands.Cog):
 
         return descendants
 
-    async def _collect_chain_images(self, start: discord.Message) -> list[bytes]:
+    async def _collect_chain_images(self, start: discord.Message) -> list[ChainImage]:
         """Collect all image attachments from a reply chain.
 
         Traverses both backward (ancestors) and forward (descendants) from the
@@ -237,7 +292,7 @@ class GifReplyChainCog(commands.Cog):
             start: Message in the chain to start collection from
 
         Returns:
-            List of raw image bytes from attachments in chain order
+            Attachments and their zoom metadata in chain order
         """
         seen: set[int] = set()
 
@@ -251,7 +306,8 @@ class GifReplyChainCog(commands.Cog):
         chain = ancestors + descendants
 
         # Extract images from chain
-        images: list[bytes] = []
+        images: list[ChainImage] = []
+        previous = None
         for message in chain:
             if len(images) >= self._max_frames:
                 break
@@ -262,30 +318,14 @@ class GifReplyChainCog(commands.Cog):
 
                 if _is_image_attachment(attachment):
                     try:
-                        images.append(await attachment.read())
+                        own = self.bot.user is not None and message.author.id == self.bot.user.id
+                        command = (previous.content or "").strip() if own and previous else ""
+                        images.append(ChainImage(await attachment.read(), attachment.filename if own else "", command))
                     except Exception:
                         _log.debug("Could not download attachment %s on message %s", attachment.id, message.id)
 
+            previous = message
         return images
-
-    def _decode_images(self, image_blobs: list[bytes]) -> list[Image.Image]:
-        """Decode raw image bytes into PIL Image objects.
-
-        Args:
-            image_blobs: List of raw image bytes
-
-        Returns:
-            List of decoded PIL Images in RGBA format
-        """
-        decoded = []
-        for blob in image_blobs:
-            try:
-                image = Image.open(io.BytesIO(blob)).convert("RGBA")
-                decoded.append(image)
-            except Exception:
-                _log.debug("Failed to decode image blob")
-
-        return decoded
 
     def _scale_images(self, images: list[Image.Image]) -> list[Image.Image]:
         """Scale images to fit within maximum dimension constraints.
@@ -349,26 +389,37 @@ class GifReplyChainCog(commands.Cog):
 
         return canvases
 
-    def _prepare_frames(self, image_blobs: list[bytes]) -> list[Image.Image]:
-        """Decode and prepare images as uniform GIF frames.
+    def _prepare_frames(self, image_blobs: list[ChainImage]) -> list[Image.Image]:
+        scaled = []
+        moves = []
+        previous = None
+        previous_size = (0, 0)
+        for item in image_blobs:
+            try:
+                with Image.open(io.BytesIO(item.data)) as source:
+                    image = ImageOps.exif_transpose(source).convert("RGBA")
+                    scaled.append(self._scale_images([image])[0])
+            except Exception:
+                previous = None
+                continue
+            moves.append(_transition(item, previous, previous_size) if previous else None)
+            previous, previous_size = item, image.size
 
-        Decodes raw image bytes, scales them to fit constraints, and places
-        them on uniform-sized canvases ready for GIF encoding.
-
-        Args:
-            image_blobs: List of raw image bytes
-
-        Returns:
-            List of prepared frames ready for GIF encoding
-        """
-        decoded = self._decode_images(image_blobs)
-        if not decoded:
-            return []
-
-        scaled = self._scale_images(decoded)
         frames = self._create_uniform_canvas(scaled)
-
-        return frames
+        count = min(12, 48 // max(1, sum(move is not None for move in moves)))
+        result = []
+        for i, (frame, move) in enumerate(zip(frames, moves, strict=True)):
+            if move is not None:
+                reverse = move == "out"
+                index = i if reverse else i - 1
+                wide, close = frames[index], frames[i - 1 if reverse else i]
+                w, h = scaled[index].size
+                dx, dy = (wide.width - w) // 2, (wide.height - h) // 2
+                left, top, right, bottom = (0.25, 0.25, 0.75, 0.75) if reverse else move
+                box = (dx + left * w, dy + top * h, dx + right * w, dy + bottom * h)
+                result.extend(_zoom_frames(wide, close, box, scaled[i - 1 if reverse else i].size, count, reverse))
+            result.append(frame)
+        return result
 
     def _resize_frames(self, frames: list[Image.Image], scale: float) -> list[Image.Image]:
         """Resize all frames by a scale factor.
@@ -408,7 +459,7 @@ class GifReplyChainCog(commands.Cog):
             format="GIF",
             save_all=True,
             append_images=quantized[1:],
-            duration=self._frame_ms,
+            duration=[frame.info.get("duration", self._frame_ms) for frame in frames],
             loop=0,
             optimize=False,  # Disable optimize for stability
             disposal=2,
@@ -437,12 +488,17 @@ class GifReplyChainCog(commands.Cog):
             return b""
 
         # Try progressively aggressive compression strategies
+        has_motion = any("duration" in frame.info for frame in frames)
         for scale in SCALE_FACTORS:
             resized_frames = self._resize_frames(frames, scale)
 
             for drop_rate in FRAME_DROPS:
-                # Drop frames: keep every Nth frame
-                sampled_frames = resized_frames[::drop_rate] if drop_rate > 1 else resized_frames
+                # Thin motion first, preserving every actual edit in zoom chains.
+                sampled_frames = [
+                    frame
+                    for i, frame in enumerate(resized_frames)
+                    if i % drop_rate == 0 or (has_motion and "duration" not in frame.info)
+                ]
 
                 # Ensure at least one frame
                 if not sampled_frames:
