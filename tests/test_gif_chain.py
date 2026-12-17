@@ -99,3 +99,49 @@ def test_pullback_finds_displaced_source():
     close = wide.crop((130, 70, 330, 270))
     box = _align_crop(wide, close, (100, 100, 300, 300), True)
     assert max(abs(a - b) for a, b in zip(box, (130, 70, 330, 270), strict=True)) <= 5
+
+
+async def test_downloads_overlap_without_reordering_or_losing_slots():
+    import asyncio
+
+    cog = GifReplyChainCog(Mock(user=SimpleNamespace(id=42)))
+    cog._max_frames = 2
+    later_finished = asyncio.Event()
+
+    async def read(index):
+        if index == 0:
+            await later_finished.wait()
+        if index == 1:
+            later_finished.set()
+            raise OSError("unavailable")
+        return bytes([index])
+
+    attachments = [
+        SimpleNamespace(id=i, content_type="image/png", filename="test.png", read=lambda i=i: read(i)) for i in range(4)
+    ]
+    msg = SimpleNamespace(author=SimpleNamespace(id=1), attachments=attachments)
+    cog._collect_ancestor_messages = AsyncMock(return_value=[msg])
+    cog._collect_descendant_messages = AsyncMock(return_value=[])
+    items = await asyncio.wait_for(cog._collect_chain_images(msg), 2)
+    assert [item.data for item in items] == [bytes([0]), bytes([2])]
+
+
+def test_compression_reuses_palettes_without_changing_frames(monkeypatch):
+    from hollingsbot.cogs import gif_chain
+
+    cog = GifReplyChainCog(Mock())
+    frames = [Image.new("RGB", (64, 64), color) for color in ("red", "blue", "green", "orange")]
+    frames[1].info["duration"] = 50
+    expected = cog._encode_gif([frames[0], frames[2], frames[3]], 128)
+    cog._max_bytes = len(expected)
+    monkeypatch.setattr(gif_chain, "PALETTE_SIZES", [128])
+    quantize = Image.Image.quantize
+    calls = []
+
+    def record(frame, *args, **kwargs):
+        calls.append(frame)
+        return quantize(frame, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "quantize", record)
+    assert cog._build_gif_bytes_sync(frames) == expected
+    assert len(calls) == len(frames)

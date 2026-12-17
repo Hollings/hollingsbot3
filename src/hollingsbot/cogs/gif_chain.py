@@ -14,6 +14,7 @@ import io
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import discord
@@ -33,6 +34,10 @@ DEFAULT_MAX_SIDE_PX = 768
 DEFAULT_FRAME_MS = 700
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB Discord limit
 DEFAULT_SCAN_LIMIT = 400
+
+# Share the CPU limit across all active GIF requests. The coordinator runs
+# in asyncio's separate executor, so it never waits on its own worker pool.
+_FRAME_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gif-frame")
 
 # GIF compression strategies
 SCALE_FACTORS = [1.0, 0.85, 0.72, 0.6, 0.5, 0.4, 0.33]
@@ -142,7 +147,8 @@ def _zoom_frames(wide, close, box, close_size, count, reverse):
     inset = min(cw, ch) // 14
     ImageDraw.Draw(mask).rectangle((inset, inset, cw - inset - 1, ch - inset - 1), fill=255)
     mask = mask.filter(ImageFilter.GaussianBlur(inset / 2))
-    for step in range(1, count + 1):
+
+    def render(step):
         t = (count + 1 - step if reverse else step) / (count + 1)
         t = t * t * (3 - 2 * t)
         ratio = max(sx, sy)
@@ -173,7 +179,9 @@ def _zoom_frames(wide, close, box, close_size, count, reverse):
             bars.paste(0, (cx, cy, cx + cw, cy + ch))
             frame.paste((0, 0, 0), (0, 0, w, h), bars)
         frame.info["duration"] = max(40, round(700 / (count + 1) / 10) * 10)
-        yield frame
+        return frame
+
+    return _FRAME_POOL.map(render, range(1, count + 1))
 
 
 class GifReplyChainCog(commands.Cog):
@@ -366,26 +374,26 @@ class GifReplyChainCog(commands.Cog):
         # Combine into full chain
         chain = ancestors + descendants
 
-        # Extract images from chain
+        async def download(attachment, own, command):
+            try:
+                return ChainImage(await attachment.read(), attachment.filename if own else "", command)
+            except Exception:
+                _log.debug("Could not download attachment %s", attachment.id)
+                return None
+
+        # Bound concurrent reads and preserve reply order even if a later
+        # attachment finishes first. Failed reads do not consume frame slots.
+        pending = []
+        for i, message in enumerate(chain):
+            own = self.bot.user is not None and message.author.id == self.bot.user.id
+            command = (chain[i - 1].content or "").strip() if own and i else ""
+            pending.extend((a, own, command) for a in message.attachments if _is_image_attachment(a))
         images: list[ChainImage] = []
-        previous = None
-        for message in chain:
-            if len(images) >= self._max_frames:
-                break
-
-            for attachment in message.attachments:
-                if len(images) >= self._max_frames:
-                    break
-
-                if _is_image_attachment(attachment):
-                    try:
-                        own = self.bot.user is not None and message.author.id == self.bot.user.id
-                        command = (previous.content or "").strip() if own and previous else ""
-                        images.append(ChainImage(await attachment.read(), attachment.filename if own else "", command))
-                    except Exception:
-                        _log.debug("Could not download attachment %s on message %s", attachment.id, message.id)
-
-            previous = message
+        while pending and len(images) < self._max_frames:
+            count = min(4, self._max_frames - len(images))
+            batch = await asyncio.gather(*(download(*args) for args in pending[:count]))
+            images.extend(item for item in batch if item is not None)
+            del pending[:count]
         return images
 
     def _scale_images(self, images: list[Image.Image]) -> list[Image.Image]:
@@ -501,7 +509,7 @@ class GifReplyChainCog(commands.Cog):
 
         return [frame.resize((new_width, new_height), Image.LANCZOS) for frame in frames]
 
-    def _encode_gif(self, frames: list[Image.Image], palette_size: int) -> bytes:
+    def _encode_gif(self, frames: list[Image.Image], palette_size: int, cache=None) -> bytes:
         """Encode frames as an animated GIF with palette quantization.
 
         Args:
@@ -511,8 +519,18 @@ class GifReplyChainCog(commands.Cog):
         Returns:
             Encoded GIF as bytes
         """
-        # Quantize each frame to reduce file size
-        quantized = [frame.convert("RGB").quantize(colors=palette_size, method=Image.MEDIANCUT) for frame in frames]
+        # A smaller frame subset can reuse the exact same palettes. Frame
+        # identities are stable while the current resized list is alive.
+        if cache is None:
+            cache = {}
+
+        def quantize(frame):
+            return frame.quantize(colors=palette_size, method=Image.Quantize.MEDIANCUT)
+
+        missing = [frame for frame in frames if (id(frame), palette_size) not in cache]
+        for frame, indexed in zip(missing, _FRAME_POOL.map(quantize, missing), strict=True):
+            cache[id(frame), palette_size] = indexed
+        quantized = [cache[id(frame), palette_size] for frame in frames]
 
         buffer = io.BytesIO()
         quantized[0].save(
@@ -551,6 +569,7 @@ class GifReplyChainCog(commands.Cog):
         # Try progressively aggressive compression strategies
         has_motion = any("duration" in frame.info for frame in frames)
         for scale in SCALE_FACTORS:
+            cache = {}
             resized_frames = self._resize_frames(frames, scale)
 
             for drop_rate in FRAME_DROPS:
@@ -567,7 +586,7 @@ class GifReplyChainCog(commands.Cog):
 
                 for palette_size in PALETTE_SIZES:
                     try:
-                        gif_data = self._encode_gif(sampled_frames, palette_size)
+                        gif_data = self._encode_gif(sampled_frames, palette_size, cache)
 
                         if len(gif_data) <= self._max_bytes:
                             return gif_data
