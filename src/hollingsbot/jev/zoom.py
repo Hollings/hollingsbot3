@@ -39,7 +39,7 @@ async def zoom_crop(data: bytes, target: str) -> tuple[bytes, tuple[int, int, in
     cy = ((top + bottom) * 256 - y) / height
     if not (0 <= cx <= 1 and 0 <= cy <= 1):
         raise JevError("Zoom target in preview padding")
-    side = min(100, image.width, image.height)
+    side = max(1, round(min(image.size) * 0.2))
     x0 = max(0, min(image.width - side, round(cx * image.width - side / 2)))
     y0 = max(0, min(image.height - side, round(cy * image.height - side / 2)))
     output = BytesIO()

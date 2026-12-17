@@ -56,6 +56,15 @@ async def test_reply_chain_zooms_to_saved_corner_and_back():
         assert gif.convert("RGB").getpixel((200, 200)) == (255, 165, 0)
 
 
+def test_large_zoom_uses_saved_crop_on_portrait_source():
+    from hollingsbot.cogs.gif_chain import _transition
+
+    source = ChainImage(b"original")
+    digest = hashlib.sha256(source.data).hexdigest()[:16]
+    zoom = ChainImage(b"close", f"zoom1_{digest}_in_800_200_200_test.png")
+    assert _transition(zoom, source, (1000, 2000)) == (0.8, 0.1, 1.0, 0.2)
+
+
 def test_mismatched_source_is_an_ordinary_cut():
     cog = GifReplyChainCog(Mock())
     frames = cog._prepare_frames(

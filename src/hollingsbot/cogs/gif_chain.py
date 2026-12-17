@@ -88,7 +88,7 @@ def _transition(item: ChainImage, previous: ChainImage, size: tuple[int, int]):
             return "out"
         x, y, side = map(int, match.groups()[2:])
         w, h = size
-        if 0 < side <= 100 and x + side <= w and y + side <= h:
+        if side > 0 and x + side <= w and y + side <= h:
             return x / w, y / h, (x + side) / w, (y + side) / h
         return None
     # Older edits don't carry crop coordinates. Approximate a centered move.

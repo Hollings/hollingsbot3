@@ -219,8 +219,8 @@ async def test_zoom_targets_original_once_and_sends_only_crop(cog, monkeypatch, 
     cog._cfg_path = images._DEFAULT_CONFIG_PATH
     prompt, spec = cog._split_prompt(command)
     assert cog._split_prompt("zoom into") is None
-    source = Image.new("RGB", (1024, 512), "red")
-    source.paste("blue", (718, 78, 818, 178))
+    source = Image.new("RGB", (2000, 1000), "red")
+    source.paste("blue", (1400, 150, 1600, 350))
     data = BytesIO()
     source.save(data, "PNG")
     cog._collect_images_for_editing = AsyncMock(return_value=([data.getvalue(), b"other"], None))
@@ -240,11 +240,11 @@ async def test_zoom_targets_original_once_and_sends_only_crop(cog, monkeypatch, 
     args = cog._execute_generation_tasks.await_args.args
     assert detail in args[1][0]
     assert cog._build_filename(detail, args[2], 42).startswith("zoom1_")
-    assert "_in_718_78_100_" in cog._build_filename(detail, args[2], 42)
+    assert "_in_1400_150_200_" in cog._build_filename(detail, args[2], 42)
     (crop,) = args[4]
     with Image.open(BytesIO(crop)) as result:
-        assert result.size == (100, 100)
-        assert result.getcolors() == [(10000, (0, 0, 255, 255))]
+        assert result.size == (200, 200)
+        assert result.getcolors() == [(40000, (0, 0, 255, 255))]
     assert cog._cost_tracker.get_history(1)[0]["total_cost"] == pytest.approx(0.04)
 
 
