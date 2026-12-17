@@ -14,6 +14,7 @@ need a clear owner and a few invariants, not a state-machine library.
 | Image request | SQLite budget reservations, request owner, separately identified provider attempts, delivery accounting | Admission reserves the whole batch atomically; no user lock spans provider I/O. Delivery consumes its reservation and debits in one transaction. Failure/cancellation releases only that request's remaining holds. Expired holds cannot authorize a late send. Replay cannot debit a delivered variant twice. |
 | Summary generation | Cached messages, clear cutoff, conditional summary insertion | Check cutoff before provider call and when saving its result. Group boundaries restart after clear. Legacy recall summaries without provenance must not reintroduce cleared context. |
 | Starboard | In-flight protection and post log | Preserve overlap protection and retry after failed send. Durable replay protection is a future improvement if duplicates after restart become a problem. |
+| Reply-chain GIF | Current Discord chain and upload limit | Re-read attachments before reuse. Cache only rendered bytes and indexed pixels for reuse within ten minutes. A restart discards the cache. Each request owns its own send. |
 
 ## Questions for an affected workflow
 

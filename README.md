@@ -436,7 +436,7 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 - `GIF_CHAIN_MAX_FRAMES` - Max frames (default: 30)
 - `GIF_CHAIN_MAX_SIDE` - Max dimension (default: 768)
 - `GIF_CHAIN_FRAME_MS` - Duration per frame (default: 700)
-- `GIF_CHAIN_MAX_BYTES` - Max size (default: 8 MB)
+- `GIF_CHAIN_MAX_BYTES` - Optional cap below the server upload limit (8 MiB fallback if unknown)
 - `GIF_CHAIN_SCAN_LIMIT` - Messages to scan (default: 400)
 
 **Dependencies**:
@@ -648,7 +648,7 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 - `GIF_CHAIN_MAX_FRAMES` - Max frames in GIF (default: 30)
 - `GIF_CHAIN_MAX_SIDE` - Max dimension per frame in pixels (default: 768)
 - `GIF_CHAIN_FRAME_MS` - Duration per frame in milliseconds (default: 700)
-- `GIF_CHAIN_MAX_BYTES` - Max GIF file size (default: 8 MB)
+- `GIF_CHAIN_MAX_BYTES` - Optional cap below the server upload limit (8 MiB fallback if unknown)
 - `GIF_CHAIN_SCAN_LIMIT` - Max messages to scan for reply chains (default: 400)
 
 **Starboard**:

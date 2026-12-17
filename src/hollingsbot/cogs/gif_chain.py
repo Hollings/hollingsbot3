@@ -14,6 +14,9 @@ import io
 import logging
 import os
 import re
+import threading
+import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -32,12 +35,12 @@ THINKING_EMOJI = "\N{THINKING FACE}"
 DEFAULT_MAX_FRAMES = 30
 DEFAULT_MAX_SIDE_PX = 768
 DEFAULT_FRAME_MS = 700
-DEFAULT_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB Discord limit
+DEFAULT_MAX_BYTES = 8 * 1024 * 1024  # fallback when the guild limit is unavailable
 DEFAULT_SCAN_LIMIT = 400
 
 # Share the CPU limit across all active GIF requests. The coordinator runs
 # in asyncio's separate executor, so it never waits on its own worker pool.
-_FRAME_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="gif-frame")
+_FRAME_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gif-frame")
 
 # GIF compression strategies
 SCALE_FACTORS = [1.0, 0.85, 0.72, 0.6, 0.5, 0.4, 0.33]
@@ -184,6 +187,37 @@ def _zoom_frames(wide, close, box, close_size, count, reverse):
     return _FRAME_POOL.map(render, range(1, count + 1))
 
 
+class _GifCache:
+    """Bounded, in-memory reuse across requests. Only store immutable bytes."""
+
+    def __init__(self, budget=64 * 1024 * 1024):
+        self.entries = OrderedDict()
+        self.budget = budget
+        self.used = 0
+        self.lock = threading.Lock()
+
+    def get(self, key):
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry and entry[0] > time.monotonic():
+                self.entries.move_to_end(key)
+                return entry[1]
+            return None
+
+    def put(self, key, data):
+        if len(data) > self.budget:
+            return
+        with self.lock:
+            old = self.entries.pop(key, None)
+            if old:
+                self.used -= len(old[1])
+            self.entries[key] = (time.monotonic() + 600, data)
+            self.used += len(data)
+            while self.used > self.budget or len(self.entries) > 512:
+                _, (_, removed) = self.entries.popitem(last=False)
+                self.used -= len(removed)
+
+
 class GifReplyChainCog(commands.Cog):
     """Cog that creates animated GIFs from Discord reply chains.
 
@@ -199,6 +233,8 @@ class GifReplyChainCog(commands.Cog):
             bot: The Discord bot instance
         """
         self.bot = bot
+        self._cache = _GifCache()
+        self._explicit_limit = "GIF_CHAIN_MAX_BYTES" in os.environ
 
         # Load configuration from environment
         self._allowed_channel_ids: set[int] = parse_id_set(os.getenv("STABLE_DIFFUSION_CHANNEL_IDS"))
@@ -525,7 +561,17 @@ class GifReplyChainCog(commands.Cog):
             cache = {}
 
         def quantize(frame):
-            return frame.quantize(colors=palette_size, method=Image.Quantize.MEDIANCUT)
+            key = (frame.size, palette_size, hashlib.sha256(frame.tobytes()).digest())
+            cached = self._cache.get(key)
+            if cached is not None:
+                size = int.from_bytes(cached[:2], "big")
+                indexed = Image.frombytes("P", frame.size, cached[2 + size :])
+                indexed.putpalette(cached[2 : 2 + size])
+                return indexed
+            indexed = frame.quantize(colors=palette_size, method=Image.Quantize.MEDIANCUT)
+            palette = bytes(indexed.getpalette())
+            self._cache.put(key, len(palette).to_bytes(2, "big") + palette + indexed.tobytes())
+            return indexed
 
         missing = [frame for frame in frames if (id(frame), palette_size) not in cache]
         for frame, indexed in zip(missing, _FRAME_POOL.map(quantize, missing), strict=True):
@@ -550,7 +596,7 @@ class GifReplyChainCog(commands.Cog):
         """Build a GIF from frames in a worker thread (encoding is CPU-heavy)."""
         return await asyncio.to_thread(self._build_gif_bytes_sync, frames)
 
-    def _build_gif_bytes_sync(self, frames: list[Image.Image]) -> bytes:
+    def _build_gif_bytes_sync(self, frames: list[Image.Image], limit: int | None = None) -> bytes:
         """Build a GIF from frames, trying compression strategies to fit size limit.
 
         Attempts multiple combinations of scaling, frame dropping, and palette
@@ -588,7 +634,7 @@ class GifReplyChainCog(commands.Cog):
                     try:
                         gif_data = self._encode_gif(sampled_frames, palette_size, cache)
 
-                        if len(gif_data) <= self._max_bytes:
+                        if len(gif_data) <= (limit or self._max_bytes):
                             return gif_data
                     except Exception:
                         _log.debug(
@@ -644,6 +690,27 @@ class GifReplyChainCog(commands.Cog):
 
         return await self._resolve_message_reference(reference, message.channel)
 
+    def _render_chain(self, items: list[ChainImage], limit: int) -> bytes | None:
+        # Re-read the live chain before lookup. Edits, deletions and branches
+        # must not replay stale output, even when the target message is unchanged.
+        key = (
+            limit,
+            self._max_side_px,
+            self._frame_ms,
+            tuple((hashlib.sha256(item.data).digest(), item.filename, item.command) for item in items),
+        )
+        cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        frames = self._prepare_frames(items)
+        if not frames:
+            return None
+        data = self._build_gif_bytes_sync(frames, limit)
+        if data and len(data) <= limit:
+            self._cache.put(key, data)
+            return data
+        return b""
+
     async def _create_and_send_gif(self, message: discord.Message, target: discord.Message) -> None:
         """Create a GIF from a reply chain and send it.
 
@@ -660,14 +727,14 @@ class GifReplyChainCog(commands.Cog):
                 await message.reply("No images found in the reply chain.", mention_author=False)
                 return
 
-            # Prepare frames (decode/scale is CPU-bound - keep off the event loop)
-            frames = await asyncio.to_thread(self._prepare_frames, image_blobs)
-            if not frames:
+            limit = getattr(message.guild, "filesize_limit", None) or self._max_bytes
+            if self._explicit_limit:
+                limit = min(limit, self._max_bytes)
+            gif_data = await asyncio.to_thread(self._render_chain, image_blobs, limit)
+            if gif_data is None:
                 await message.reply("Could not decode images from the reply chain.", mention_author=False)
                 return
 
-            # Build GIF
-            gif_data = await self._build_gif_bytes(frames)
             if not gif_data:
                 await message.reply("Failed to build GIF.", mention_author=False)
                 return

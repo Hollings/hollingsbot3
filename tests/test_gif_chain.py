@@ -132,7 +132,7 @@ def test_compression_reuses_palettes_without_changing_frames(monkeypatch):
     cog = GifReplyChainCog(Mock())
     frames = [Image.new("RGB", (64, 64), color) for color in ("red", "blue", "green", "orange")]
     frames[1].info["duration"] = 50
-    expected = cog._encode_gif([frames[0], frames[2], frames[3]], 128)
+    expected = GifReplyChainCog(Mock())._encode_gif([frames[0], frames[2], frames[3]], 128)
     cog._max_bytes = len(expected)
     monkeypatch.setattr(gif_chain, "PALETTE_SIZES", [128])
     quantize = Image.Image.quantize
@@ -145,3 +145,41 @@ def test_compression_reuses_palettes_without_changing_frames(monkeypatch):
     monkeypatch.setattr(Image.Image, "quantize", record)
     assert cog._build_gif_bytes_sync(frames) == expected
     assert len(calls) == len(frames)
+
+
+def test_repeat_and_extended_chains_reuse_only_unchanged_pixels(monkeypatch):
+    cog = GifReplyChainCog(Mock())
+    items = [ChainImage(png("red")), ChainImage(png("blue"))]
+    first = cog._render_chain(items, 1000000)
+    original = Image.Image.quantize
+    calls = []
+
+    def record(frame, *args, **kwargs):
+        calls.append(frame.getpixel((0, 0)))
+        return original(frame, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "quantize", record)
+    assert cog._render_chain(items, 1000000) == first
+    assert not calls
+    items.append(ChainImage(png("orange")))
+    extended = cog._render_chain(items, 1000000)
+    assert calls == [(255, 165, 0)]
+    assert extended == GifReplyChainCog(Mock())._render_chain(items, 1000000)
+    assert cog._render_chain(items, 10) == b""
+    items[1] = ChainImage(png("green"))
+    assert cog._render_chain(items, 1000000) != extended
+
+
+async def test_guild_limit_and_explicit_ceiling_are_request_local(monkeypatch):
+    for ceiling, expected in [(None, 10485760), ("8000000", 8000000)]:
+        monkeypatch.delenv("GIF_CHAIN_MAX_BYTES", raising=False)
+        if ceiling:
+            monkeypatch.setenv("GIF_CHAIN_MAX_BYTES", ceiling)
+        cog = GifReplyChainCog(Mock())
+        cog._collect_chain_images = AsyncMock(return_value=[ChainImage(b"source")])
+        cog._render_chain = Mock(return_value=b"encoded")
+        msg = AsyncMock()
+        msg.guild.filesize_limit = 10485760
+        await cog._create_and_send_gif(msg, Mock())
+        assert cog._render_chain.call_args.args[1] == expected
+        msg.reply.assert_awaited_once()
