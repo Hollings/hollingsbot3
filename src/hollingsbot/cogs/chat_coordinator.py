@@ -621,6 +621,7 @@ async def setup(bot: commands.Bot) -> None:
     from hollingsbot.cogs.chat_bots.grok_bot import GrokBot
     from hollingsbot.cogs.chat_bots.jev_bot import JevBot
     from hollingsbot.cogs.chat_bots.llama_bot import LlamaBot
+    from hollingsbot.cogs.chat_bots.relic_bot import RelicBot
     from hollingsbot.cogs.chat_bots.temp_bot import TempBotManager
 
     # Initialize bots with typing tracker
@@ -643,5 +644,6 @@ async def setup(bot: commands.Bot) -> None:
     coordinator.register_bot(jev)
     for jev_copy in jev_copies:
         coordinator.register_bot(jev_copy)
+    coordinator.register_bot(RelicBot(bot, coordinator, coordinator.typing_tracker))
 
     _LOG.info("Chat system initialized with all bots")

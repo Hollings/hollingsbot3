@@ -265,46 +265,36 @@ def chat_lines(history: list[ConversationTurn], count: int, *, include_images: b
     return lines
 
 
-class JevBot:
-    """Answers humans (and bots that stop on their own) in its channels, and every message where spawned."""
+class VisitingBot:
+    """Shared channel visits, cancellation and webhook delivery for named guests."""
 
-    def __init__(
-        self, bot: commands.Bot, coordinator: Any, typing_tracker: Any, settings: JevBotSettings | None = None
-    ):
+    avatar_file: Path | None = None
+
+    def __init__(self, bot: commands.Bot, coordinator: Any, typing_tracker: Any, settings: JevBotSettings):
         self.bot = bot
         self.coordinator = coordinator
         self.typing_tracker = typing_tracker
-        self.settings = settings or JevBotSettings.from_env()
+        self.settings = settings
         self.whitelist_channels: set[int] = set(self.settings.channels)
-        self.ledger = JevLedger()
-        self.lexicon = Lexicon()
         self.spawns = JevSpawns(bot=self.settings.name)
         self._spawned: dict[int, int] | None = None  # channel -> replies left; loaded on first use
         self._visit_ids: dict[int, object] = {}
         self._visit_locks: dict[int, asyncio.Lock] = {}
-        self._writer: JevWriter | None = None
         self._webhooks: dict[int, discord.Webhook | None] = {}
         self._active: dict[int, asyncio.Task] = {}
         self._cleanups: set[asyncio.Task] = set()
         self.rng = random.Random()  # cameo rolls
-        w = self.settings.writer
-        _LOG.info(
-            "JevBot initialized (name=%s, channels=%s, cameo=%s at %.3f, units=%s, no_repeat=%s, suggest=%s, "
-            "born=%d, known_only=%s, llm_pages=%d, own_page=%s, max_words=%d, stop=%s)",
-            self.settings.name,
-            sorted(self.whitelist_channels),
-            sorted(self.settings.cameo_channels),
-            self.settings.cameo_chance,
-            w.units,
-            w.no_repeat,
-            self.settings.suggest_model or "off",
-            w.vocab_size,
-            w.known_only,
-            w.llm_pages,
-            w.own_page,
-            w.max_words,
-            w.stop,
-        )
+
+    async def _learn_from(self, message: discord.Message) -> None:
+        """Optional per-speaker learning for Jev."""
+
+    async def _over_budget(self, message: discord.Message) -> bool:
+        return False
+
+    async def _write_and_send(
+        self, message: discord.Message, chat: list[ChatLine], *, visit: object | None = None
+    ) -> dict | None:
+        raise NotImplementedError
 
     # ------------------------------------------------------------ coordinator API
 
@@ -314,27 +304,29 @@ class JevBot:
     async def receive_message(self, message: discord.Message, history: list[ConversationTurn]) -> dict | None:
         if not self._should_respond(message):
             return None
+        visit = self._visit_ids.get(message.channel.id)
         if _is_human(message):  # it learns from people, not from the bots it talks to
             await self._learn_from(message)
         if not history or history[-1].message_id != message.id:
-            _LOG.warning("JevBot: latest history turn is not message %s; skipping", message.id)
+            _LOG.warning("Visiting bot: latest history turn is not message %s; skipping", message.id)
             return None
         if await self._over_budget(message):
             return None
         chat = await asyncio.to_thread(
             chat_lines, history, self.settings.context_messages, include_images=self.settings.images
         )
-        return await self._answer(message, chat)
+        return await self._answer(message, chat, visit)
 
-    async def _answer(self, message: discord.Message, chat: list[ChatLine]) -> dict | None:
+    async def _answer(self, message: discord.Message, chat: list[ChatLine], visit: object | None) -> dict | None:
         """Reply to ``chat`` in ``message``'s channel, replacing a reply already under way there.
 
         Returns the posted reply (None if nothing was posted); a newer message cancels it.
         """
         channel = message.channel
-        visit = self._visit_ids.get(channel.id) if channel.id in self.spawned else None
+        if self._visit_ids.get(channel.id) is not visit:
+            return None
         await self._cancel_generation(channel.id)
-        if visit is not None and self._visit_ids.get(channel.id) is not visit:
+        if self._visit_ids.get(channel.id) is not visit:
             return None
         task = asyncio.create_task(self._write_and_send(message, chat, visit=visit))
         self._active[channel.id] = task
@@ -344,16 +336,6 @@ class JevBot:
             if self._active.get(channel.id) is task:
                 self._active.pop(channel.id, None)
 
-    async def _over_budget(self, message: discord.Message) -> bool:
-        """Past today's budget: react instead of replying."""
-        spent = await asyncio.to_thread(self.ledger.spent_today)
-        if spent < self.settings.daily_budget:
-            return False
-        _LOG.info("JevBot over daily budget ($%.4f >= $%.2f)", spent, self.settings.daily_budget)
-        with contextlib.suppress(discord.HTTPException):
-            await message.add_reaction(OVER_BUDGET_REACTION)
-        return True
-
     async def _cancel_generation(self, channel_id: int) -> None:
         task = self._active.pop(channel_id, None)
         if task and not task.done():
@@ -361,18 +343,6 @@ class JevBot:
             # The task's own cleanup is shielded; no need to wait for it here.
             with contextlib.suppress(asyncio.CancelledError, TimeoutError):
                 await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
-
-    async def _learn_from(self, message: discord.Message) -> None:
-        """Every human message in Jev's channels teaches it the words in it."""
-        speaker = get_display_name(message.author)
-        text = chat_utils.clean_mentions(message, self.bot)
-        try:
-            new = await asyncio.to_thread(self.lexicon.learn, text, speaker=speaker, channel_id=message.channel.id)
-        except Exception:
-            _LOG.exception("JevBot could not learn from message %s", message.id)
-            return
-        if new:
-            _LOG.info("Jev learned %s from %s", new, speaker)
 
     # ------------------------------------------------------------------ spawning
 
@@ -383,7 +353,7 @@ class JevBot:
             self._spawned = self.spawns.active()
             self._visit_ids.update({channel_id: object() for channel_id in self._spawned})
             if self._spawned:
-                _LOG.info("Jev is still visiting %s (channel: replies left)", self._spawned)
+                _LOG.info("%s is still visiting %s (channel: replies left)", self.settings.name, self._spawned)
         return self._spawned
 
     async def spawn(self, ctx: commands.Context, replies: int) -> None:
@@ -403,7 +373,7 @@ class JevBot:
             await asyncio.to_thread(self.spawns.start, channel.id, replies, by=get_display_name(ctx.author))
             self.spawned[channel.id] = replies
             visit = self._visit_ids[channel.id] = object()
-        _LOG.info("Jev spawned in %s by %s for %d replies", channel.id, ctx.author, replies)
+        _LOG.info("%s spawned in %s by %s for %d replies", name, channel.id, ctx.author, replies)
         if visiting:
             await ctx.send(f"**{name}** is already here; it has {replies} replies left now.")
             return
@@ -435,7 +405,7 @@ class JevBot:
         )
         if self._visit_ids.get(channel.id) is not visit or channel.id in self._active:
             return
-        answer = asyncio.ensure_future(self._answer(message, chat))
+        answer = asyncio.ensure_future(self._answer(message, chat, visit))
         try:
             await asyncio.wait({answer})
         except asyncio.CancelledError:
@@ -461,7 +431,7 @@ class JevBot:
             self.spawned.pop(channel.id, None)
             self._visit_ids.pop(channel.id, None)
         if left == 0:
-            _LOG.info("Jev left %s", channel.id)
+            _LOG.info("%s left %s", self.settings.name, channel.id)
             webhook = await self._webhook_for(channel)
             with contextlib.suppress(discord.HTTPException):
                 if channel.id not in self._visit_ids:
@@ -524,7 +494,7 @@ class JevBot:
         if any(bot["webhook_id"] == webhook_id for bot in get_temp_bots_for_channel(channel_id)):
             return True
         for other in self.coordinator.bots:
-            if isinstance(other, JevBot) and other is not self and channel_id in other.spawned:
+            if isinstance(other, VisitingBot) and other is not self and channel_id in other.spawned:
                 hook = other._webhooks.get(channel_id)
                 if hook is not None and hook.id == webhook_id:
                     return True
@@ -541,6 +511,162 @@ class JevBot:
 
     # ------------------------------------------------------------------ writing
 
+    async def aclose(self) -> None:
+        pending = list(self._active.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.gather(*self._cleanups, return_exceptions=True)
+
+    async def _deliver_reply(
+        self,
+        channel: discord.abc.Messageable,
+        webhook: discord.Webhook | None,
+        reply: Reply | None,
+        chat: list[ChatLine],
+        visit: object | None,
+        *,
+        text: str,
+        image: bytes | None = None,
+        error: bool = False,
+    ) -> dict | None:
+        """Settle a confirmed Discord post even if the request is cancelled afterwards."""
+        sent: discord.Message | None = None
+        try:
+            if visit is None or self._visit_ids.get(channel.id) is visit:
+                sent = await self._post(channel, webhook, text, image=image)
+        except discord.HTTPException:
+            _LOG.exception("Visiting bot could not post its reply in channel %s", channel.id)
+        finally:
+            settlement = asyncio.create_task(
+                self._settle_reply(channel, reply, chat, sent.id if sent else None, visit, error)
+            )
+            self._cleanups.add(settlement)
+            settlement.add_done_callback(self._cleanups.discard)
+            await asyncio.shield(settlement)
+        if sent is None:
+            return None
+        return {
+            "message_id": sent.id,
+            "text": text,
+            "webhook_id": webhook.id if webhook is not None else None,
+            "bot_name": self.settings.name,
+        }
+
+    async def _settle_reply(
+        self,
+        channel: discord.abc.Messageable,
+        reply: Reply | None,
+        chat: list[ChatLine],
+        message_id: int | None,
+        visit: object | None,
+        error: bool,
+    ) -> None:
+        if message_id is not None and visit is not None:
+            try:
+                await self._count_reply(channel, visit)
+            except Exception:
+                _LOG.exception("Visiting bot failed to settle a visit reply")
+
+    async def _post(
+        self,
+        channel: discord.abc.Messageable,
+        webhook: discord.Webhook | None,
+        text: str,
+        *,
+        image: bytes | None = None,
+    ) -> discord.Message | None:
+        """Post ``text`` as Jev (its webhook, or the bot itself without one); nothing if empty."""
+        if not text:
+            return None
+        kwargs = {"file": discord.File(io.BytesIO(image), filename="jev-box.png")} if image is not None else {}
+        if webhook is not None:
+            return await webhook.send(text, username=self.settings.name, wait=True, **kwargs)
+        return await channel.send(text, **kwargs)
+
+    # ------------------------------------------------------------------ webhook
+
+    async def _webhook_for(self, channel: discord.abc.Messageable) -> discord.Webhook | None:
+        """Find or create this bot's webhook in ``channel``, named after it (None if not allowed)."""
+        if channel.id in self._webhooks:
+            return self._webhooks[channel.id]
+        webhook: discord.Webhook | None = None
+        if isinstance(channel, discord.TextChannel):
+            try:
+                mine = [
+                    w
+                    for w in await channel.webhooks()
+                    if w.name == self.settings.name and w.user is not None and w.user.id == self.bot.user.id and w.token
+                ]
+                if mine:
+                    webhook = mine[0]
+                else:
+                    avatar = self.avatar_file.read_bytes() if self.avatar_file and self.avatar_file.exists() else None
+                    webhook = await channel.create_webhook(
+                        name=self.settings.name, avatar=avatar, reason=f"{self.settings.name} chat bot"
+                    )
+            except discord.Forbidden:
+                _LOG.warning("Visiting bot has no Manage Webhooks in %s; posting as the bot", channel.id)
+            except discord.HTTPException:
+                _LOG.exception("Visiting bot could not set up a webhook in %s; posting as the bot", channel.id)
+                return None  # not cached: try again next message
+        self._webhooks[channel.id] = webhook
+        return webhook
+
+
+class JevBot(VisitingBot):
+    """The word-by-word visitor, with its own vocabulary and spending ledger."""
+
+    avatar_file = AVATAR_FILE
+
+    def __init__(
+        self, bot: commands.Bot, coordinator: Any, typing_tracker: Any, settings: JevBotSettings | None = None
+    ):
+        super().__init__(bot, coordinator, typing_tracker, settings or JevBotSettings.from_env())
+        self.ledger = JevLedger()
+        self.lexicon = Lexicon()
+        self._writer: JevWriter | None = None
+        w = self.settings.writer
+        _LOG.info(
+            "JevBot initialized (name=%s, channels=%s, cameo=%s at %.3f, units=%s, no_repeat=%s, suggest=%s, "
+            "born=%d, known_only=%s, llm_pages=%d, own_page=%s, max_words=%d, stop=%s)",
+            self.settings.name,
+            sorted(self.whitelist_channels),
+            sorted(self.settings.cameo_channels),
+            self.settings.cameo_chance,
+            w.units,
+            w.no_repeat,
+            self.settings.suggest_model or "off",
+            w.vocab_size,
+            w.known_only,
+            w.llm_pages,
+            w.own_page,
+            w.max_words,
+            w.stop,
+        )
+
+    async def _over_budget(self, message: discord.Message) -> bool:
+        """Past today's budget: react instead of replying."""
+        spent = await asyncio.to_thread(self.ledger.spent_today)
+        if spent < self.settings.daily_budget:
+            return False
+        _LOG.info("JevBot over daily budget ($%.4f >= $%.2f)", spent, self.settings.daily_budget)
+        with contextlib.suppress(discord.HTTPException):
+            await message.add_reaction(OVER_BUDGET_REACTION)
+        return True
+
+    async def _learn_from(self, message: discord.Message) -> None:
+        """Every human message in Jev's channels teaches it the words in it."""
+        speaker = get_display_name(message.author)
+        text = chat_utils.clean_mentions(message, self.bot)
+        try:
+            new = await asyncio.to_thread(self.lexicon.learn, text, speaker=speaker, channel_id=message.channel.id)
+        except Exception:
+            _LOG.exception("JevBot could not learn from message %s", message.id)
+            return
+        if new:
+            _LOG.info("Jev learned %s from %s", new, speaker)
+
     def _get_writer(self) -> JevWriter:
         if self._writer is None:
             model = self.settings.suggest_model
@@ -553,11 +679,7 @@ class JevBot:
         return self._writer
 
     async def aclose(self) -> None:
-        pending = list(self._active.values())
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.gather(*self._cleanups, return_exceptions=True)
+        await super().aclose()
         if self._writer is not None:
             await self._writer.client.aclose()
             if self._writer.suggester is not None:
@@ -613,50 +735,7 @@ class JevBot:
         )
         return await self._deliver_reply(channel, webhook, reply, chat, visit, text=reply.text, image=annotation)
 
-    async def _deliver_reply(
-        self,
-        channel: discord.abc.Messageable,
-        webhook: discord.Webhook | None,
-        reply: Reply,
-        chat: list[ChatLine],
-        visit: object | None,
-        *,
-        text: str,
-        image: bytes | None = None,
-        error: bool = False,
-    ) -> dict | None:
-        """Settle a confirmed Discord post even if the request is cancelled afterwards."""
-        sent: discord.Message | None = None
-        try:
-            if visit is None or self._visit_ids.get(channel.id) is visit:
-                sent = await self._post(channel, webhook, text, image=image)
-        except discord.HTTPException:
-            _LOG.exception("JevBot could not post its reply in channel %s", channel.id)
-        finally:
-            settlement = asyncio.create_task(
-                self._settle_reply(channel, reply, chat, sent.id if sent else None, visit, error)
-            )
-            self._cleanups.add(settlement)
-            settlement.add_done_callback(self._cleanups.discard)
-            await asyncio.shield(settlement)
-        if sent is None:
-            return None
-        return {
-            "message_id": sent.id,
-            "text": text,
-            "webhook_id": webhook.id if webhook is not None else None,
-            "bot_name": self.settings.name,
-        }
-
-    async def _settle_reply(
-        self,
-        channel: discord.abc.Messageable,
-        reply: Reply,
-        chat: list[ChatLine],
-        message_id: int | None,
-        visit: object | None,
-        error: bool,
-    ) -> None:
+    async def _settle_reply(self, channel, reply, chat, message_id, visit, error) -> None:
         try:
             await asyncio.to_thread(
                 self.ledger.record,
@@ -668,27 +747,7 @@ class JevBot:
             )
         except Exception:
             _LOG.exception("JevBot failed to record reply usage")
-        if message_id is not None and visit is not None:
-            try:
-                await self._count_reply(channel, visit)
-            except Exception:
-                _LOG.exception("JevBot failed to settle a visit reply")
-
-    async def _post(
-        self,
-        channel: discord.abc.Messageable,
-        webhook: discord.Webhook | None,
-        text: str,
-        *,
-        image: bytes | None = None,
-    ) -> discord.Message | None:
-        """Post ``text`` as Jev (its webhook, or the bot itself without one); nothing if empty."""
-        if not text:
-            return None
-        kwargs = {"file": discord.File(io.BytesIO(image), filename="jev-box.png")} if image is not None else {}
-        if webhook is not None:
-            return await webhook.send(text, username=self.settings.name, wait=True, **kwargs)
-        return await channel.send(text, **kwargs)
+        await super()._settle_reply(channel, reply, chat, message_id, visit, error)
 
     async def _log_interrupted(self, channel_id: int, chat: list[ChatLine], draft: Reply) -> None:
         try:
@@ -697,32 +756,3 @@ class JevBot:
             )
         except Exception:
             _LOG.exception("JevBot failed to log an interrupted reply")
-
-    # ------------------------------------------------------------------ webhook
-
-    async def _webhook_for(self, channel: discord.abc.Messageable) -> discord.Webhook | None:
-        """Find or create this bot's webhook in ``channel``, named after it (None if not allowed)."""
-        if channel.id in self._webhooks:
-            return self._webhooks[channel.id]
-        webhook: discord.Webhook | None = None
-        if isinstance(channel, discord.TextChannel):
-            try:
-                mine = [
-                    w
-                    for w in await channel.webhooks()
-                    if w.name == self.settings.name and w.user is not None and w.user.id == self.bot.user.id and w.token
-                ]
-                if mine:
-                    webhook = mine[0]
-                else:
-                    avatar = AVATAR_FILE.read_bytes() if AVATAR_FILE.exists() else None
-                    webhook = await channel.create_webhook(
-                        name=self.settings.name, avatar=avatar, reason="Jev chat bot"
-                    )
-            except discord.Forbidden:
-                _LOG.warning("JevBot has no Manage Webhooks in %s; posting as the bot", channel.id)
-            except discord.HTTPException:
-                _LOG.exception("JevBot could not set up a webhook in %s; posting as the bot", channel.id)
-                return None  # not cached: try again next message
-        self._webhooks[channel.id] = webhook
-        return webhook

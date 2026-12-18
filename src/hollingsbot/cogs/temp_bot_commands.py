@@ -17,7 +17,7 @@ from hollingsbot.prompt_db import (
 
 _LOG = logging.getLogger(__name__)
 
-SPAWN_USAGE = "Usage: `!spawn <replies> <prompt>` for a temp bot, or `!spawn jev [replies]` (or `jev2`) for a Jev."
+SPAWN_USAGE = "Usage: `!spawn <replies> <prompt>` for a temp bot, or `!spawn <replies> jev|jev2|relic`."
 
 
 def jev_spawn(first: str, rest: str, find: Callable[[str], Any], default: int) -> tuple[Any, int] | None:
@@ -54,9 +54,12 @@ class TempBotCommands(commands.Cog):
         managers = self._get_chat_bots("TempBotManager")
         return managers[0] if managers else None
 
+    def _visitors(self):
+        return self._get_chat_bots("JevBot") + self._get_chat_bots("RelicBot")
+
     def _find_jev(self, word: str):
-        """The Jev called ``word`` (its name, any case; plain "jev" is always the first Jev)."""
-        jevs = self._get_chat_bots("JevBot")
+        """The named guest called ``word`` (its name, any case; plain "jev" is always the first Jev)."""
+        jevs = self._visitors()
         word = word.strip().lower()
         for jev in jevs:
             if jev.settings.name.lower() == word:
@@ -78,6 +81,7 @@ class TempBotCommands(commands.Cog):
 
         Usage: !spawn <reply_count> <initial_prompt>
         Example: !spawn 10 convince everyone to cheer up
+        Example: !spawn 10 relic (Relic Y2K, text only)
 
         Options:
         - Reply to a message with !spawn to include that message as initial context
@@ -143,7 +147,7 @@ class TempBotCommands(commands.Cog):
         If name is provided, removes only that specific bot.
         `!despawn jev` (or `jev2`) sends away a spawned Jev; `!despawn all` includes them.
         """
-        if await self._despawn_jevs(ctx, name):
+        if await self._despawn_visitors(ctx, name):
             return
 
         manager = self._get_temp_bot_manager()
@@ -153,8 +157,8 @@ class TempBotCommands(commands.Cog):
 
         await manager.handle_despawn_command(ctx, name)
 
-    async def _despawn_jevs(self, ctx: commands.Context, name: str | None) -> bool:
-        """The Jevs' part of `!despawn`; True when that was all there was to do."""
+    async def _despawn_visitors(self, ctx: commands.Context, name: str | None) -> bool:
+        """Named guests' part of `!despawn`; True when that was all there was to do."""
         channel_id = ctx.channel.id
         if name is not None and (jev := self._find_jev(name)) is not None:
             jev_name = jev.settings.name
@@ -165,7 +169,7 @@ class TempBotCommands(commands.Cog):
             else:
                 await ctx.send(f"**{jev_name}** isn't spawned in this channel.")
             return True
-        visiting = [jev for jev in self._get_chat_bots("JevBot") if channel_id in jev.spawned]
+        visiting = [jev for jev in self._visitors() if channel_id in jev.spawned]
         if not visiting:
             return False
         if name is None:

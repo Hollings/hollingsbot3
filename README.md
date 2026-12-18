@@ -610,6 +610,12 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 - `TEXT_TIMEOUT` - LLM generation timeout in seconds (default: 180)
 - `SYSTEM_PROMPT_FILE` - Path to system prompt file (default: config/system_prompt.txt)
 
+**Relic** ([General Reasoning](https://platform.gr.inc/docs), text only)
+
+- Set `RELIC_API_KEY` in the bot's `.env`. Relic uses `relic-y2k-20b-chat` directly with a December 31, 1999 perspective.
+- `!spawn 10 relic` or `!spawn relic 10` brings Relic in for ten replies, including its opener. The default is 10, with a range of 1–20. `!despawn relic` ends the visit.
+- Each generation sends up to ten recent chat turns to General Reasoning and requests at most 192 output tokens. The prepaid balance is separate from Jev's ledger. Failed or interrupted calls can cost credits even when no reply was delivered.
+
 **Jev** (TypeSafe's decision model writing one word at a time; see [src/hollingsbot/jev/README.md](src/hollingsbot/jev/README.md)):
 - `JEV_BOT_CHANNELS` - CSV of channel IDs where Jev answers every human message (empty = off); `!spawn jev [N]` brings it to any other channel for N replies
 - `JEV_BOT_NAME` - Webhook display name, and the name Jev is told it has (default: Jev)

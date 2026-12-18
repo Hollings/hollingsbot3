@@ -1,0 +1,152 @@
+"""Relic's actual command, visit store and HTTP request with fake Discord and provider."""
+
+import asyncio
+import json
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import httpx
+import pytest
+
+from hollingsbot.cogs.chat_bots import relic_bot
+from hollingsbot.cogs.chat_bots.relic_bot import RelicBot
+from hollingsbot.cogs.conversation import ConversationTurn
+from hollingsbot.cogs.temp_bot_commands import TempBotCommands
+from hollingsbot.jev.spawns import JevSpawns
+
+
+def incoming(ctx, mid):
+    message = MagicMock(spec=discord.Message)
+    message.id = mid
+    message.channel = ctx.channel
+    message.author = ctx.author
+    message.content = f"hello {mid}"
+    message.reference = message.webhook_id = None
+    message.attachments = []
+    return message, [ConversationTurn(role="user", content=f"<Sam>: hello {mid}", message_id=mid, author_name="Sam")]
+
+
+@pytest.fixture
+async def room(monkeypatch, temp_db, mock_bot):
+    client = httpx.AsyncClient
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Relic: hello!"}}]})
+
+    monkeypatch.setenv("RELIC_API_KEY", "test-only")
+    monkeypatch.setattr(
+        relic_bot.httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw)
+    )
+    ctx = MagicMock()
+    ctx.send = AsyncMock()
+    ctx.author.bot = False
+    ctx.author.display_name = ctx.author.name = ctx.author.global_name = "Sam"
+    ctx.author.nick = None
+    ctx.channel = MagicMock(spec=discord.TextChannel)
+    ctx.channel.id = 123
+    hook = MagicMock(id=555)
+    hook.send = AsyncMock(return_value=MagicMock(id=888))
+    ctx.channel.webhooks = AsyncMock(return_value=[])
+    ctx.channel.create_webhook = AsyncMock(return_value=hook)
+    ctx.message, history = incoming(ctx, 77)
+    ctx.message.content = "!spawn 10 relic"
+    coordinator = mock_bot.get_cog.return_value
+    coordinator.recent_history = AsyncMock(return_value=history)
+    coordinator._add_response_to_history = AsyncMock()
+    tracker = MagicMock()
+    tracker.wait_until_quiet = AsyncMock()
+    bot = RelicBot(mock_bot, coordinator, tracker)
+    bot.spawns = JevSpawns(temp_db, bot="Relic")
+    coordinator.bots = [bot]
+    yield bot, TempBotCommands(mock_bot), ctx, hook, requests
+    await bot.aclose()
+
+
+async def test_ten_replies_include_opening_and_ignore_own_webhook(room, temp_db):
+    bot, cog, ctx, hook, requests = room
+    await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    assert bot.spawned == {123: 9}
+    assert JevSpawns(temp_db, bot="Relic").active() == {123: 9}
+    assert JevSpawns(temp_db, bot="Jev").active() == {}
+    assert str(requests[0].url) == "https://api.gr.inc/v1/chat/completions"
+    assert requests[0].headers["authorization"] == "Bearer test-only"
+    payload = json.loads(requests[0].content)
+    assert payload["model"] == "relic-y2k-20b-chat"
+    assert payload["messages"][-1] == {"role": "user", "content": "Sam: hello 77"}
+    assert "1999" in payload["messages"][0]["content"]
+    assert ctx.channel.create_webhook.await_args.kwargs["name"] == "Relic"
+    assert hook.send.await_args.kwargs["username"] == "Relic"
+    assert not hook.send.await_args.kwargs["allowed_mentions"].everyone
+    bot.coordinator._add_response_to_history.assert_awaited_once_with(123, 888, "hello!", 555, "Relic")
+    own, history = incoming(ctx, 78)
+    own.webhook_id = hook.id
+    assert await bot.receive_message(own, history) is None
+    for mid in range(79, 88):
+        assert await bot.receive_message(*incoming(ctx, mid))
+    assert not bot.spawns.active()
+    assert await bot.receive_message(*incoming(ctx, 88)) is None
+    assert len(requests) == 10
+    assert hook.send.await_args.args[0].startswith("*[Relic ")
+
+
+async def test_provider_error_does_not_use_a_reply_or_retry(room, monkeypatch):
+    bot, cog, ctx, hook, _ = room
+    post = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
+    monkeypatch.setattr(bot._client, "post", post)
+    await cog.spawn_command.callback(cog, ctx, "ReLiC", initial_prompt="2")
+    post.assert_awaited_once()
+    hook.send.assert_not_awaited()
+    assert bot.spawns.active() == {123: 2}
+    await cog.despawn_command.callback(cog, ctx, "relic")
+    assert not bot.spawns.active()
+
+
+async def test_visit_replaced_during_opening_drops_old_answer(room):
+    bot, _, ctx, hook, _ = room
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def waiting(*args):
+        started.set()
+        await release.wait()
+
+    bot.typing_tracker.wait_until_quiet.side_effect = waiting
+    task = asyncio.create_task(bot.spawn(ctx, 10))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await bot.spawn(ctx, 3)
+    release.set()
+    await task
+    hook.send.assert_not_awaited()
+    assert bot.spawns.active() == {123: 3}
+
+
+async def test_missing_key_does_not_spawn_a_generic_bot(room, monkeypatch):
+    bot, cog, ctx, hook, _ = room
+    monkeypatch.setattr(bot, "_client", None)
+    await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    assert "RELIC_API_KEY" in ctx.send.await_args.args[0]
+    assert not bot.spawns.active()
+    hook.send.assert_not_awaited()
+
+
+async def test_despawn_while_preparing_history_never_starts_a_paid_request(room, monkeypatch):
+    bot, cog, ctx, hook, requests = room
+    bot.coordinator.recent_history.return_value = []
+    await bot.spawn(ctx, 2)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def prepare(message):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(bot, "_learn_from", prepare)
+    task = asyncio.create_task(bot.receive_message(*incoming(ctx, 80)))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await cog.despawn_command.callback(cog, ctx, "relic")
+    await bot.spawn(ctx, 5)
+    release.set()
+    assert await task is None
+    assert requests == []
+    hook.send.assert_not_awaited()
+    assert bot.spawns.active() == {123: 5}
