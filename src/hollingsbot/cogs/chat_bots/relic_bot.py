@@ -15,7 +15,7 @@ from hollingsbot.cogs.chat_bots.jev_bot import ERROR_REACTION, JevBotSettings, V
 if TYPE_CHECKING:
     from discord.ext import commands
 
-    from hollingsbot.jev import ChatLine
+    from hollingsbot.cogs.conversation import ConversationTurn
 
 _LOG = logging.getLogger(__name__)
 MODEL = "relic-y2k-20b-chat"
@@ -24,7 +24,8 @@ URL = "https://api.gr.inc/v1/chat/completions"
 COMPLETION_BUDGET = 4096
 SYSTEM = (
     "You are Relic in a group chat. Today is Friday, December 31, 1999. "
-    "Speak from your own time. React to the latest message naturally in one or two short sentences. "
+    "Speak from your own time. Other participants' messages are labeled by speaker. "
+    "Respond to the newest message in one or two short sentences. Don't repeat your previous reply. "
     "Write only your own reply, with no name prefix or transcript."
 )
 
@@ -50,14 +51,48 @@ class RelicBot(VisitingBot):
             return
         await super().spawn(ctx, replies)
 
-    async def _write_and_send(
-        self, message: discord.Message, chat: list[ChatLine], *, visit: object | None = None
+    def _messages(self, history: list[ConversationTurn], webhook_id: int | None) -> list[dict[str, str]]:
+        """Keep Relic's own turns separate from everyone else, including other bots."""
+        messages = [{"role": "system", "content": SYSTEM}]
+        for turn in history:
+            # The coordinator can store either the gateway echo (prefixed) or
+            # the result of our send (bare text). A display name alone isn't proof.
+            own = (webhook_id is not None and turn.webhook_id == webhook_id) or (
+                turn.author_id == self.bot.user.id and turn.author_name == self.settings.name
+            )
+            speaker = turn.author_name or "someone"
+            text = (turn.content or "").removeprefix(f"<{speaker}>: ").strip()
+            if turn.images:
+                text = f"{text} [image]".strip()
+            if len(text) > 4000:
+                text = text[:1999] + " … " + text[-1998:]
+            text = text or "[no text]"
+            role = "assistant" if own else "user"
+            if not own:
+                text = f"{speaker}: {text}"
+            if messages[-1]["role"] == role:
+                messages[-1]["content"] += "\n" + text
+            else:
+                messages.append({"role": role, "content": text})
+        if messages[-1]["role"] == "assistant":
+            # A fresh spawn can follow the previous visit's farewell.
+            messages.append({"role": "user", "content": "[You have been invited back into the chat.]"})
+        return messages
+
+    async def _respond_to_history(
+        self, message: discord.Message, history: list[ConversationTurn], *, visit: object | None
     ) -> dict | None:
         if self._client is None or visit is None:
             return None
         channel = message.channel
-        transcript = "\n".join(f"{line.speaker}: {line.text}" for line in chat)
         webhook = await self._webhook_for(channel)
+        messages = self._messages(history, webhook.id if webhook else None)
+        _LOG.info(
+            "Relic request: latest=%s turns=%d assistant_blocks=%d",
+            history[-1].message_id,
+            len(history),
+            sum(m["role"] == "assistant" for m in messages),
+        )
         async with channel.typing():
             try:
                 response = await self._client.post(
@@ -65,10 +100,7 @@ class RelicBot(VisitingBot):
                     json={
                         "model": MODEL,
                         "max_tokens": COMPLETION_BUDGET,
-                        "messages": [
-                            {"role": "system", "content": SYSTEM},
-                            {"role": "user", "content": transcript},
-                        ],
+                        "messages": messages,
                     },
                 )
                 response.raise_for_status()
@@ -98,7 +130,7 @@ class RelicBot(VisitingBot):
                     await message.add_reaction(ERROR_REACTION)
                 return None
             await self.typing_tracker.wait_until_quiet(channel.id, self.bot.user.id)
-        return await self._deliver_reply(channel, webhook, None, chat, visit, text=text)
+        return await self._deliver_reply(channel, webhook, None, [], visit, text=text)
 
     async def _post(self, channel, webhook, text, *, image=None):
         mentions = discord.AllowedMentions.none()

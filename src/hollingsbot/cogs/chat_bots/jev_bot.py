@@ -291,8 +291,8 @@ class VisitingBot:
     async def _over_budget(self, message: discord.Message) -> bool:
         return False
 
-    async def _write_and_send(
-        self, message: discord.Message, chat: list[ChatLine], *, visit: object | None = None
+    async def _respond_to_history(
+        self, message: discord.Message, history: list[ConversationTurn], *, visit: object | None
     ) -> dict | None:
         raise NotImplementedError
 
@@ -312,13 +312,12 @@ class VisitingBot:
             return None
         if await self._over_budget(message):
             return None
-        chat = await asyncio.to_thread(
-            chat_lines, history, self.settings.context_messages, include_images=self.settings.images
-        )
-        return await self._answer(message, chat, visit)
+        return await self._answer(message, history, visit)
 
-    async def _answer(self, message: discord.Message, chat: list[ChatLine], visit: object | None) -> dict | None:
-        """Reply to ``chat`` in ``message``'s channel, replacing a reply already under way there.
+    async def _answer(
+        self, message: discord.Message, history: list[ConversationTurn], visit: object | None
+    ) -> dict | None:
+        """Reply to the history in ``message``'s channel, replacing a reply already under way there.
 
         Returns the posted reply (None if nothing was posted); a newer message cancels it.
         """
@@ -328,7 +327,8 @@ class VisitingBot:
         await self._cancel_generation(channel.id)
         if self._visit_ids.get(channel.id) is not visit:
             return None
-        task = asyncio.create_task(self._write_and_send(message, chat, visit=visit))
+        recent = history[-self.settings.context_messages :]
+        task = asyncio.create_task(self._respond_to_history(message, recent, visit=visit))
         self._active[channel.id] = task
         try:
             return await task
@@ -400,12 +400,9 @@ class VisitingBot:
             return
         if await self._over_budget(message):
             return
-        chat = await asyncio.to_thread(
-            chat_lines, history, self.settings.context_messages, include_images=self.settings.images
-        )
         if self._visit_ids.get(channel.id) is not visit or channel.id in self._active:
             return
-        answer = asyncio.ensure_future(self._answer(message, chat, visit))
+        answer = asyncio.ensure_future(self._answer(message, history, visit))
         try:
             await asyncio.wait({answer})
         except asyncio.CancelledError:
@@ -685,6 +682,14 @@ class JevBot(VisitingBot):
             if self._writer.suggester is not None:
                 await self._writer.suggester.aclose()
             self._writer = None
+
+    async def _respond_to_history(
+        self, message: discord.Message, history: list[ConversationTurn], *, visit: object | None
+    ) -> dict | None:
+        chat = await asyncio.to_thread(
+            chat_lines, history, self.settings.context_messages, include_images=self.settings.images
+        )
+        return await self._write_and_send(message, chat, visit=visit)
 
     async def _write_and_send(
         self, message: discord.Message, chat: list[ChatLine], *, visit: object | None = None

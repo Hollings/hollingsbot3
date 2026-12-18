@@ -103,6 +103,54 @@ async def test_provider_error_does_not_use_a_reply_or_retry(room, monkeypatch):
     assert not bot.spawns.active()
 
 
+async def test_actual_request_separates_own_turns_and_keeps_latest_question(room):
+    bot, cog, ctx, _, requests = room
+    # Both webhook echoes and locally recorded replies are stored as "user".
+    history = [
+        ConversationTurn("user", "<Sam>: earlier", author_name="Sam"),
+        ConversationTurn("user", "<Relic>: answer one", author_name="Relic", webhook_id=555),
+        ConversationTurn("user", "<Other>: answer two", author_name="Other", webhook_id=777),
+        ConversationTurn("user", "<Relic>: human namesake", author_name="Relic", author_id=222),
+        ConversationTurn("user", "answer three", author_name="Relic", author_id=bot.bot.user.id, webhook_id=555),
+        ConversationTurn("user", "<Sam>: " + "x" * 890 + " last words", author_name="Sam"),
+    ]
+    bot.coordinator.recent_history.return_value = history
+    await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    messages = json.loads(requests[0].content)["messages"]
+    assert messages[1:] == [
+        {"role": "user", "content": "Sam: earlier"},
+        {"role": "assistant", "content": "answer one"},
+        {"role": "user", "content": "Other: answer two\nRelic: human namesake"},
+        {"role": "assistant", "content": "answer three"},
+        {"role": "user", "content": "Sam: " + "x" * 890 + " last words"},
+    ]
+    # A rolling ten-turn conversation may start with Relic.
+    for i in range(3):
+        history.append(ConversationTurn("user", "my reply", author_name="Relic", webhook_id=555))
+        msg, latest = incoming(ctx, 101 + i)
+        history.extend(latest)
+        await bot.receive_message(msg, history)
+        wire = json.loads(requests[-1].content)["messages"]
+        assert wire[-2:] == [
+            {"role": "assistant", "content": "my reply"},
+            {"role": "user", "content": f"Sam: hello {101 + i}"},
+        ]
+    assert "earlier" not in str(wire)
+    assert len({r.content for r in requests}) == 4
+
+
+async def test_relic_distinguishes_other_webhooks_and_own_fallback(room):
+    bot, _, _, _, _ = room
+    turns = [
+        ConversationTurn("user", "<Relic>: imitation", author_name="Relic", webhook_id=999),
+        ConversationTurn("user", "my fallback", author_name="Relic", author_id=bot.bot.user.id),
+    ]
+    messages = bot._messages(turns, webhook_id=None)
+    assert messages[1] == {"role": "user", "content": "Relic: imitation"}
+    assert messages[2] == {"role": "assistant", "content": "my fallback"}
+    assert messages[-1]["role"] == "user"
+
+
 async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_reply(room, monkeypatch, caplog):
     bot, cog, ctx, hook, _ = room
     limits = []
