@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import discord
 import httpx
 
-from hollingsbot.cogs.chat_bots.jev_bot import ERROR_REACTION, JevBotSettings, Visit, VisitingBot
+from hollingsbot.cogs.chat_bots.jev_bot import ERROR_REACTION, SPAWNED_REACTION, JevBotSettings, Visit, VisitingBot
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -35,7 +35,7 @@ _SELF_LABEL = re.compile(r"^(?:Relic:|\[(?:me|relic|relic shrugs)\]:?)\s*", re.I
 
 
 class RelicBot(VisitingBot):
-    wait_for_new_chat = True
+    join_on_respawn = True
 
     def __init__(self, bot: commands.Bot, coordinator: Any, typing_tracker: Any):
         super().__init__(
@@ -57,15 +57,17 @@ class RelicBot(VisitingBot):
             return
         await super().spawn(ctx, replies)
 
+    def _is_own_turn(self, turn: ConversationTurn, webhook_id: int | None) -> bool:
+        # The coordinator stores webhook echoes and local sends. A display name alone isn't proof.
+        return (webhook_id is not None and turn.webhook_id == webhook_id) or (
+            turn.author_id == self.bot.user.id and turn.author_name == self.settings.name
+        )
+
     def _messages(self, history: list[ConversationTurn], webhook_id: int | None) -> list[dict[str, str]]:
         """Keep Relic's own turns separate from everyone else, including other bots."""
         messages = [{"role": "system", "content": SYSTEM}]
         for turn in history:
-            # The coordinator can store either the gateway echo (prefixed) or
-            # the result of our send (bare text). A display name alone isn't proof.
-            own = (webhook_id is not None and turn.webhook_id == webhook_id) or (
-                turn.author_id == self.bot.user.id and turn.author_name == self.settings.name
-            )
+            own = self._is_own_turn(turn, webhook_id)
             speaker = turn.author_name or "someone"
             text = (turn.content or "").removeprefix(f"<{speaker}>: ").strip()
             # A reply hint can quote a message from before the spawn.
@@ -93,12 +95,40 @@ class RelicBot(VisitingBot):
         # A restart restores the reply count, not the previous chat.
         if visit.after_message_id is None:
             visit.after_message_id = message.id - 1
-        history = [t for t in history if t.message_id is not None and t.message_id > visit.after_message_id]
-        if not history or history[-1].message_id != message.id:
+        if message.id < visit.after_message_id:
             return None
         channel = message.channel
         webhook = await self._webhook_for(channel)
-        messages = self._messages(history, webhook.id if webhook else None)
+        webhook_id = webhook.id if webhook else None
+        if message.id == visit.after_message_id:
+            # The coordinator already excludes commands and cleared messages.
+            # Answer one prior turn, never our own farewell or the whole backlog.
+            if any(t.message_id and t.message_id > message.id for t in history):
+                return None  # live chat has already overtaken the spawn
+            opener = next(
+                (
+                    t
+                    for t in reversed(history)
+                    if t.message_id and t.message_id < message.id and not self._is_own_turn(t, webhook_id)
+                ),
+                None,
+            )
+            if opener is None:
+                with contextlib.suppress(discord.HTTPException):
+                    await message.add_reaction(SPAWNED_REACTION)
+                return None
+            visit.opener_id = opener.message_id
+            history = [opener]
+        else:
+            history = [
+                t
+                for t in history
+                if t.message_id is not None
+                and (t.message_id == visit.opener_id or t.message_id > visit.after_message_id)
+            ]
+            if not history or history[-1].message_id != message.id:
+                return None
+        messages = self._messages(history, webhook_id)
         _LOG.info(
             "Relic request: latest=%s turns=%d assistant_blocks=%d",
             history[-1].message_id,

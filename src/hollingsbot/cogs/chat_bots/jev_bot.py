@@ -270,13 +270,14 @@ class Visit:
     """Identity for cancellation and delivery. Restored visits have no known start ID."""
 
     after_message_id: int | None = None
+    opener_id: int | None = None
 
 
 class VisitingBot:
     """Shared channel visits, cancellation and webhook delivery for named guests."""
 
     avatar_file: Path | None = None
-    wait_for_new_chat = False
+    join_on_respawn = False
 
     def __init__(self, bot: commands.Bot, coordinator: Any, typing_tracker: Any, settings: JevBotSettings):
         self.bot = bot
@@ -382,14 +383,11 @@ class VisitingBot:
             self.spawned[channel.id] = replies
             visit = self._visit_ids[channel.id] = Visit(ctx.message.id)
         _LOG.info("%s spawned in %s by %s for %d replies", name, channel.id, ctx.author, replies)
-        if self.wait_for_new_chat:
-            # Also avoid injecting a status message into the new context on respawn.
-            with contextlib.suppress(discord.HTTPException):
-                await ctx.message.add_reaction(SPAWNED_REACTION)
-            return
-        if visiting:
+        if visiting and not self.join_on_respawn:
             await ctx.send(f"**{name}** is already here; it has {replies} replies left now.")
             return
+        if visiting:
+            await self._cancel_generation(channel.id)
         await self._join(ctx.message, visit)
 
     async def despawn(self, channel: discord.abc.Messageable) -> bool:

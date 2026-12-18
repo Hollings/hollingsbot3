@@ -51,10 +51,10 @@ async def room(monkeypatch, temp_db, mock_bot):
     hook.send = AsyncMock(return_value=MagicMock(id=888))
     ctx.channel.webhooks = AsyncMock(return_value=[])
     ctx.channel.create_webhook = AsyncMock(return_value=hook)
-    ctx.message, history = incoming(ctx, 77)
+    ctx.message, _ = incoming(ctx, 77)
     ctx.message.content = "!spawn 10 relic"
     coordinator = mock_bot.get_cog.return_value
-    coordinator.recent_history = AsyncMock(return_value=history)
+    coordinator.recent_history = AsyncMock(return_value=[])
     coordinator._add_response_to_history = AsyncMock()
     tracker = MagicMock()
     tracker.wait_until_quiet = AsyncMock()
@@ -65,11 +65,56 @@ async def room(monkeypatch, temp_db, mock_bot):
     await bot.aclose()
 
 
-async def test_ten_replies_start_with_new_chat_and_ignore_own_webhook(room, temp_db):
+async def test_spawn_answers_only_latest_and_keeps_it_for_followups(room):
+    bot, cog, ctx, hook, requests = room
+    history = [
+        *incoming(ctx, 72)[1],
+        ConversationTurn(
+            "user", "<Sam>: (Replying to <Lee>: stale)\nfavorite color?", author_name="Sam", message_id=74
+        ),
+        ConversationTurn("user", "*[Relic leaves]*", author_name="Relic", webhook_id=555, message_id=75),
+        *incoming(ctx, 77)[1],
+    ]
+    bot.coordinator.recent_history.return_value = history
+    await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    assert len(requests) == 1
+    question = {"role": "user", "content": "favorite color?"}
+    assert json.loads(requests[0].content)["messages"][1:] == [question]
+    hook.send.assert_awaited_once()
+    assert bot.spawns.active() == {123: 9}
+    bot.coordinator._add_response_to_history.assert_awaited_once_with(123, 888, "hello!", 555, "Relic")
+    history.append(ConversationTurn("user", "hello!", author_name="Relic", webhook_id=555, message_id=888))
+    msg, latest = incoming(ctx, 889)
+    await bot.receive_message(msg, history + latest)
+    assert json.loads(requests[1].content)["messages"][1:] == [
+        question,
+        {"role": "assistant", "content": "hello!"},
+        {"role": "user", "content": "hello 889"},
+    ]
+    ctx.message.id = 890
+    bot.coordinator.recent_history.return_value = history + latest
+    await bot.spawn(ctx, 3)
+    assert json.loads(requests[2].content)["messages"][1:] == [{"role": "user", "content": "hello 889"}]
+    assert bot.spawns.active() == {123: 2}
+
+
+async def test_new_live_message_overtakes_spawn_without_a_second_request(room):
+    bot, _, ctx, hook, requests = room
+    msg, latest = incoming(ctx, 78)
+    bot.coordinator.recent_history.return_value = incoming(ctx, 76)[1] + latest
+    await bot.spawn(ctx, 3)
+    assert not requests
+    await bot.receive_message(msg, bot.coordinator.recent_history.return_value)
+    assert json.loads(requests[0].content)["messages"][1:] == [{"role": "user", "content": "hello 78"}]
+    hook.send.assert_awaited_once()
+    assert bot.spawns.active() == {123: 2}
+
+
+async def test_ten_replies_start_with_new_chat_if_no_history_and_ignore_own_webhook(room, temp_db):
     bot, cog, ctx, hook, requests = room
     await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
     ctx.message.add_reaction.assert_awaited_once_with(SPAWNED_REACTION)
-    bot.coordinator.recent_history.assert_not_awaited()
+    bot.coordinator.recent_history.assert_awaited_once_with(ctx.channel)
     assert not requests
     assert bot.spawned == {123: 10}
     msg, latest = incoming(ctx, 78)
@@ -265,7 +310,8 @@ async def test_visit_replaced_during_first_reply_drops_old_answer(room):
     ctx.message.id = 79
     await bot.spawn(ctx, 3)
     release.set()
-    await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
     hook.send.assert_not_awaited()
     assert bot.spawns.active() == {123: 3}
 

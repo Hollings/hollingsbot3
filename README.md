@@ -613,8 +613,8 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 **Relic** ([General Reasoning](https://platform.gr.inc/docs), text only)
 
 - Set `RELIC_API_KEY` in the bot's `.env`. Relic uses `relic-y2k-20b-chat` directly and chats as a regular in the group, with no fixed date in the prompt.
-- `!spawn 10 relic` or `!spawn relic 10` brings Relic in for ten replies. It reacts with ✅ and waits for a new message. The default is 10, with a range of 1–20. `!despawn relic` ends the visit.
-- Each spawn resets Relic's context, even during an active visit. Relic sees up to ten turns after the command, without automatic speaker labels or quoted reply previews. Its own replies have the assistant role. A restart preserves the remaining count and starts fresh with the next message.
+- `!spawn 10 relic` or `!spawn relic 10` brings Relic in for ten replies, including an immediate reply to the latest chat message from someone else. If there's nothing to answer, it reacts with ✅ and waits. The default is 10, with a range of 1–20. `!despawn relic` ends the visit.
+- Each spawn resets Relic's context to that one message, even during an active visit. Relic sees up to ten recent turns from there, without automatic speaker labels or quoted reply previews. Its own replies have the assistant role. A restart preserves the remaining count and starts fresh with the next message.
 - The 4,096-token ceiling covers both reasoning and the short visible answer. Only the answer goes to Discord. The prepaid balance is separate from Jev's ledger. Failed or interrupted calls can cost credits even when no reply was delivered.
 
 **Jev** (TypeSafe's decision model writing one word at a time; see [src/hollingsbot/jev/README.md](src/hollingsbot/jev/README.md)):
