@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 MODEL = "relic-y2k-20b-chat"
 URL = "https://api.gr.inc/v1/chat/completions"
+# GR counts reasoning against this limit before emitting any visible answer.
+COMPLETION_BUDGET = 4096
 SYSTEM = (
     "You are Relic in a group chat. Today is Friday, December 31, 1999. "
     "Speak from your own time. React to the latest message naturally in one or two short sentences. "
@@ -36,7 +38,11 @@ class RelicBot(VisitingBot):
             JevBotSettings(channels=frozenset(), name="Relic", context_messages=10, images=False),
         )
         key = os.getenv("RELIC_API_KEY", "").strip()
-        self._client = httpx.AsyncClient(headers={"Authorization": f"Bearer {key}"}, timeout=30.0) if key else None
+        self._client = (
+            httpx.AsyncClient(headers={"Authorization": f"Bearer {key}"}, timeout=httpx.Timeout(90, connect=10))
+            if key
+            else None
+        )
 
     async def spawn(self, ctx: commands.Context, replies: int) -> None:
         if self._client is None:
@@ -58,7 +64,7 @@ class RelicBot(VisitingBot):
                     URL,
                     json={
                         "model": MODEL,
-                        "max_tokens": 192,
+                        "max_tokens": COMPLETION_BUDGET,
                         "messages": [
                             {"role": "system", "content": SYSTEM},
                             {"role": "user", "content": transcript},
@@ -66,13 +72,25 @@ class RelicBot(VisitingBot):
                     },
                 )
                 response.raise_for_status()
-                content = response.json()["choices"][0]["message"]["content"]
-                if not isinstance(content, str):
-                    raise ValueError("missing text")
-                text = content.strip().removeprefix("Relic:").strip()[:2000]
+                data = response.json()
+                choice = data["choices"][0]
+                # Never fall back to reasoning_content, even on a truncated completion.
+                content = choice["message"].get("content")
+                text = content.strip().removeprefix("Relic:").strip()[:2000] if isinstance(content, str) else ""
                 if not text:
-                    raise ValueError("empty reply")
-            except (httpx.HTTPError, ValueError, IndexError, KeyError, TypeError) as exc:
+                    usage = data.get("usage") or {}
+                    _LOG.warning(
+                        "Relic returned no visible text in channel %s (HTTP %s, finish=%s, tokens=%s, reasoning=%s)",
+                        channel.id,
+                        response.status_code,
+                        choice.get("finish_reason"),
+                        usage.get("completion_tokens"),
+                        usage.get("reasoning_tokens"),
+                    )
+                    with contextlib.suppress(discord.HTTPException):
+                        await message.add_reaction(ERROR_REACTION)
+                    return None
+            except (httpx.HTTPError, ValueError, IndexError, KeyError, TypeError, AttributeError) as exc:
                 # Never log headers, provider bodies or chat text. Don't retry a potentially billed call.
                 status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
                 _LOG.warning("Relic failed in channel %s (%s, HTTP %s)", channel.id, type(exc).__name__, status)

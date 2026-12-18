@@ -103,6 +103,42 @@ async def test_provider_error_does_not_use_a_reply_or_retry(room, monkeypatch):
     assert not bot.spawns.active()
 
 
+async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_reply(room, monkeypatch, caplog):
+    bot, cog, ctx, hook, _ = room
+    limits = []
+
+    async def complete(url, *, json):
+        limits.append(json["max_tokens"])
+        # Simulate an exhausted first response and then the observed 563-token thinking phase.
+        enough = len(limits) > 1 and limits[-1] >= 641
+        used = 641 if enough else limits[-1]
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop" if enough else "length",
+                        "message": {"content": "Happy Y2K!" if enough else "", "reasoning_content": "private draft"},
+                    }
+                ],
+                "usage": {"completion_tokens": used, "reasoning_tokens": 563 if enough else used},
+            },
+        )
+
+    monkeypatch.setattr(bot._client, "post", complete)
+    await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    assert len(limits) == 1
+    assert "finish=length" in caplog.text
+    hook.send.assert_not_awaited()
+    assert bot.spawns.active() == {123: 10}
+    result = await bot.receive_message(*incoming(ctx, 78))
+    assert result["text"] == "Happy Y2K!"
+    assert hook.send.await_args.args == ("Happy Y2K!",)
+    assert "private draft" not in caplog.text
+    assert bot.spawns.active() == {123: 9}
+
+
 async def test_visit_replaced_during_opening_drops_old_answer(room):
     bot, _, ctx, hook, _ = room
     started, release = asyncio.Event(), asyncio.Event()
