@@ -75,7 +75,11 @@ async def test_ten_replies_include_opening_and_ignore_own_webhook(room, temp_db)
     payload = json.loads(requests[0].content)
     assert payload["model"] == "relic-y2k-20b-chat"
     assert payload["messages"][-1] == {"role": "user", "content": "Sam: hello 77"}
-    assert "1999" in payload["messages"][0]["content"]
+    persona = payload["messages"][0]
+    assert persona["role"] == "system"
+    assert "Relic" in persona["content"]
+    assert "1999" not in persona["content"]
+    assert "new year" not in persona["content"].lower()
     assert ctx.channel.create_webhook.await_args.kwargs["name"] == "Relic"
     assert hook.send.await_args.kwargs["username"] == "Relic"
     assert not hook.send.await_args.kwargs["allowed_mentions"].everyone
@@ -151,7 +155,13 @@ async def test_relic_distinguishes_other_webhooks_and_own_fallback(room):
     assert messages[-1]["role"] == "user"
 
 
-async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_reply(room, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("truncated", "visible_reply"),
+    [("", "hello"), ("<think>private draft", "private draft</think>\n\nRelic: hello")],
+)
+async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_reply(
+    room, monkeypatch, caplog, truncated, visible_reply
+):
     bot, cog, ctx, hook, _ = room
     limits = []
 
@@ -167,7 +177,10 @@ async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_r
                 "choices": [
                     {
                         "finish_reason": "stop" if enough else "length",
-                        "message": {"content": "Happy Y2K!" if enough else "", "reasoning_content": "private draft"},
+                        "message": {
+                            "content": visible_reply if enough else truncated,
+                            "reasoning_content": "private draft",
+                        },
                     }
                 ],
                 "usage": {"completion_tokens": used, "reasoning_tokens": 563 if enough else used},
@@ -181,8 +194,8 @@ async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_r
     hook.send.assert_not_awaited()
     assert bot.spawns.active() == {123: 10}
     result = await bot.receive_message(*incoming(ctx, 78))
-    assert result["text"] == "Happy Y2K!"
-    assert hook.send.await_args.args == ("Happy Y2K!",)
+    assert result["text"] == "hello"
+    assert hook.send.await_args.args == ("hello",)
     assert "private draft" not in caplog.text
     assert bot.spawns.active() == {123: 9}
 

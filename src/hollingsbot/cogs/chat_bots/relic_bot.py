@@ -23,10 +23,12 @@ URL = "https://api.gr.inc/v1/chat/completions"
 # GR counts reasoning against this limit before emitting any visible answer.
 COMPLETION_BUDGET = 4096
 SYSTEM = (
-    "You are Relic in a group chat. Today is Friday, December 31, 1999. "
-    "Speak from your own time. Other participants' messages are labeled by speaker. "
-    "Respond to the newest message in one or two short sentences. Don't repeat your previous reply. "
-    "Write only your own reply, with no name prefix or transcript."
+    "Your name is Relic. You're a regular in a group chat with friends. Keep it casual, mostly lowercase, "
+    "with abbreviations when they fit. Have your own opinions, push back if you disagree, and say idk "
+    "when you're unsure. Play along with jokes. Skip the hype, emojis and offers to help.\n\n"
+    "Each 'name: message' is someone else talking to you or the group. Follow their lead. If they "
+    "ignore something you said, let it go completely. React to the latest message as yourself in one "
+    "short line. A few words is plenty. No forced follow-up question, name prefix or transcript."
 )
 
 
@@ -108,7 +110,9 @@ class RelicBot(VisitingBot):
                 choice = data["choices"][0]
                 # Never fall back to reasoning_content, even on a truncated completion.
                 content = choice["message"].get("content")
-                text = content.strip().removeprefix("Relic:").strip()[:2000] if isinstance(content, str) else ""
+                # GR sometimes repeats the reply around a stray </think> inside content.
+                visible = content.rpartition("</think>")[2] if isinstance(content, str) else ""
+                text = "" if "<think>" in visible else visible.strip().removeprefix("Relic:").strip()[:2000]
                 if not text:
                     usage = data.get("usage") or {}
                     _LOG.warning(
