@@ -5,12 +5,13 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 from typing import TYPE_CHECKING, Any
 
 import discord
 import httpx
 
-from hollingsbot.cogs.chat_bots.jev_bot import ERROR_REACTION, JevBotSettings, VisitingBot
+from hollingsbot.cogs.chat_bots.jev_bot import ERROR_REACTION, JevBotSettings, Visit, VisitingBot
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -23,16 +24,19 @@ URL = "https://api.gr.inc/v1/chat/completions"
 # GR counts reasoning against this limit before emitting any visible answer.
 COMPLETION_BUDGET = 4096
 SYSTEM = (
-    "Your name is Relic. You're a regular in a group chat with friends. Keep it casual, mostly lowercase, "
+    "You're Relic, a regular in a group chat with friends. Keep it casual, mostly lowercase, "
     "with abbreviations when they fit. Have your own opinions, push back if you disagree, and say idk "
     "when you're unsure. Play along with jokes. Skip the hype, emojis and offers to help.\n\n"
-    "Each 'name: message' is someone else talking to you or the group. Follow their lead. If they "
-    "ignore something you said, let it go completely. React to the latest message as yourself in one "
-    "short line. A few words is plenty. No forced follow-up question, name prefix or transcript."
+    "Follow the conversation. If people ignore something you said, let it go. React to the latest "
+    "message in one short line. A few words is plenty. Just write what you'd say, without an "
+    "introduction, stage directions or a forced follow-up question."
 )
+_SELF_LABEL = re.compile(r"^(?:Relic:|\[(?:me|relic|relic shrugs)\]:?)\s*", re.IGNORECASE)
 
 
 class RelicBot(VisitingBot):
+    wait_for_new_chat = True
+
     def __init__(self, bot: commands.Bot, coordinator: Any, typing_tracker: Any):
         super().__init__(
             bot,
@@ -64,27 +68,33 @@ class RelicBot(VisitingBot):
             )
             speaker = turn.author_name or "someone"
             text = (turn.content or "").removeprefix(f"<{speaker}>: ").strip()
+            # A reply hint can quote a message from before the spawn.
+            if not own and text.startswith("(Replying to <"):
+                text = text.partition("\n")[2].strip()
+            if own:
+                text = _SELF_LABEL.sub("", text)
             if turn.images:
                 text = f"{text} [image]".strip()
             if len(text) > 4000:
                 text = text[:1999] + " … " + text[-1998:]
             text = text or "[no text]"
             role = "assistant" if own else "user"
-            if not own:
-                text = f"{speaker}: {text}"
             if messages[-1]["role"] == role:
                 messages[-1]["content"] += "\n" + text
             else:
                 messages.append({"role": role, "content": text})
-        if messages[-1]["role"] == "assistant":
-            # A fresh spawn can follow the previous visit's farewell.
-            messages.append({"role": "user", "content": "[You have been invited back into the chat.]"})
         return messages
 
     async def _respond_to_history(
-        self, message: discord.Message, history: list[ConversationTurn], *, visit: object | None
+        self, message: discord.Message, history: list[ConversationTurn], *, visit: Visit | None
     ) -> dict | None:
         if self._client is None or visit is None:
+            return None
+        # A restart restores the reply count, not the previous chat.
+        if visit.after_message_id is None:
+            visit.after_message_id = message.id - 1
+        history = [t for t in history if t.message_id is not None and t.message_id > visit.after_message_id]
+        if not history or history[-1].message_id != message.id:
             return None
         channel = message.channel
         webhook = await self._webhook_for(channel)
@@ -112,7 +122,7 @@ class RelicBot(VisitingBot):
                 content = choice["message"].get("content")
                 # GR sometimes repeats the reply around a stray </think> inside content.
                 visible = content.rpartition("</think>")[2] if isinstance(content, str) else ""
-                text = "" if "<think>" in visible else visible.strip().removeprefix("Relic:").strip()[:2000]
+                text = "" if "<think>" in visible else _SELF_LABEL.sub("", visible.strip())[:2000]
                 if not text:
                     usage = data.get("usage") or {}
                     _LOG.warning(

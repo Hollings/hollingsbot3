@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from hollingsbot.cogs.chat_bots import relic_bot
+from hollingsbot.cogs.chat_bots.jev_bot import SPAWNED_REACTION
 from hollingsbot.cogs.chat_bots.relic_bot import RelicBot
 from hollingsbot.cogs.conversation import ConversationTurn
 from hollingsbot.cogs.temp_bot_commands import TempBotCommands
@@ -64,9 +65,15 @@ async def room(monkeypatch, temp_db, mock_bot):
     await bot.aclose()
 
 
-async def test_ten_replies_include_opening_and_ignore_own_webhook(room, temp_db):
+async def test_ten_replies_start_with_new_chat_and_ignore_own_webhook(room, temp_db):
     bot, cog, ctx, hook, requests = room
     await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    ctx.message.add_reaction.assert_awaited_once_with(SPAWNED_REACTION)
+    bot.coordinator.recent_history.assert_not_awaited()
+    assert not requests
+    assert bot.spawned == {123: 10}
+    msg, latest = incoming(ctx, 78)
+    assert await bot.receive_message(msg, [*incoming(ctx, 76)[1], *incoming(ctx, 77)[1], *latest])
     assert bot.spawned == {123: 9}
     assert JevSpawns(temp_db, bot="Relic").active() == {123: 9}
     assert JevSpawns(temp_db, bot="Jev").active() == {}
@@ -74,7 +81,7 @@ async def test_ten_replies_include_opening_and_ignore_own_webhook(room, temp_db)
     assert requests[0].headers["authorization"] == "Bearer test-only"
     payload = json.loads(requests[0].content)
     assert payload["model"] == "relic-y2k-20b-chat"
-    assert payload["messages"][-1] == {"role": "user", "content": "Sam: hello 77"}
+    assert payload["messages"][1:] == [{"role": "user", "content": "hello 78"}]
     persona = payload["messages"][0]
     assert persona["role"] == "system"
     assert "Relic" in persona["content"]
@@ -83,7 +90,7 @@ async def test_ten_replies_include_opening_and_ignore_own_webhook(room, temp_db)
     assert ctx.channel.create_webhook.await_args.kwargs["name"] == "Relic"
     assert hook.send.await_args.kwargs["username"] == "Relic"
     assert not hook.send.await_args.kwargs["allowed_mentions"].everyone
-    bot.coordinator._add_response_to_history.assert_awaited_once_with(123, 888, "hello!", 555, "Relic")
+    bot.coordinator._add_response_to_history.assert_not_awaited()
     own, history = incoming(ctx, 78)
     own.webhook_id = hook.id
     assert await bot.receive_message(own, history) is None
@@ -100,6 +107,7 @@ async def test_provider_error_does_not_use_a_reply_or_retry(room, monkeypatch):
     post = AsyncMock(side_effect=httpx.ReadTimeout("timeout"))
     monkeypatch.setattr(bot._client, "post", post)
     await cog.spawn_command.callback(cog, ctx, "ReLiC", initial_prompt="2")
+    await bot.receive_message(*incoming(ctx, 78))
     post.assert_awaited_once()
     hook.send.assert_not_awaited()
     assert bot.spawns.active() == {123: 2}
@@ -118,26 +126,30 @@ async def test_actual_request_separates_own_turns_and_keeps_latest_question(room
         ConversationTurn("user", "answer three", author_name="Relic", author_id=bot.bot.user.id, webhook_id=555),
         ConversationTurn("user", "<Sam>: " + "x" * 890 + " last words", author_name="Sam"),
     ]
-    bot.coordinator.recent_history.return_value = history
     await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    for mid, turn in enumerate(history, 78):
+        turn.message_id = mid
+    await bot.receive_message(incoming(ctx, 83)[0], history)
     messages = json.loads(requests[0].content)["messages"]
     assert messages[1:] == [
-        {"role": "user", "content": "Sam: earlier"},
+        {"role": "user", "content": "earlier"},
         {"role": "assistant", "content": "answer one"},
-        {"role": "user", "content": "Other: answer two\nRelic: human namesake"},
+        {"role": "user", "content": "answer two\nhuman namesake"},
         {"role": "assistant", "content": "answer three"},
-        {"role": "user", "content": "Sam: " + "x" * 890 + " last words"},
+        {"role": "user", "content": "x" * 890 + " last words"},
     ]
     # A rolling ten-turn conversation may start with Relic.
     for i in range(3):
-        history.append(ConversationTurn("user", "my reply", author_name="Relic", webhook_id=555))
-        msg, latest = incoming(ctx, 101 + i)
+        history.append(
+            ConversationTurn("user", "my reply", author_name="Relic", webhook_id=555, message_id=100 + 2 * i)
+        )
+        msg, latest = incoming(ctx, 101 + 2 * i)
         history.extend(latest)
         await bot.receive_message(msg, history)
         wire = json.loads(requests[-1].content)["messages"]
         assert wire[-2:] == [
             {"role": "assistant", "content": "my reply"},
-            {"role": "user", "content": f"Sam: hello {101 + i}"},
+            {"role": "user", "content": f"hello {101 + 2 * i}"},
         ]
     assert "earlier" not in str(wire)
     assert len({r.content for r in requests}) == 4
@@ -150,14 +162,51 @@ async def test_relic_distinguishes_other_webhooks_and_own_fallback(room):
         ConversationTurn("user", "my fallback", author_name="Relic", author_id=bot.bot.user.id),
     ]
     messages = bot._messages(turns, webhook_id=None)
-    assert messages[1] == {"role": "user", "content": "Relic: imitation"}
+    assert messages[1] == {"role": "user", "content": "imitation"}
     assert messages[2] == {"role": "assistant", "content": "my fallback"}
-    assert messages[-1]["role"] == "user"
+
+
+async def test_respawn_forgets_old_turns_and_quoted_text_even_on_later_requests(room):
+    bot, _, ctx, _, requests = room
+    await bot.spawn(ctx, 5)
+    await bot.receive_message(*incoming(ctx, 78))
+    ctx.message.id = 80
+    await bot.spawn(ctx, 4)
+    ctx.send.assert_not_awaited()
+    assert ctx.message.add_reaction.await_count == 2
+    assert await bot.receive_message(*incoming(ctx, 79)) is None
+    assert len(requests) == 1
+    msg, latest = incoming(ctx, 81)
+    latest[0].content = "<Sam>: (Replying to <Other>: old text)\nask Lee"
+    history = [*incoming(ctx, 78)[1], ConversationTurn("user", "unknown age"), *latest]
+    await bot.receive_message(msg, history)
+    assert json.loads(requests[-1].content)["messages"][1:] == [{"role": "user", "content": "ask Lee"}]
+    history.append(ConversationTurn("user", "[me] ok", author_name="Relic", webhook_id=555, message_id=82))
+    msg, latest = incoming(ctx, 83)
+    await bot.receive_message(msg, history + latest)
+    assert json.loads(requests[-1].content)["messages"][1:] == [
+        {"role": "user", "content": "ask Lee"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "hello 83"},
+    ]
+
+
+async def test_restored_visit_starts_with_only_new_message(room):
+    bot, _, ctx, _, requests = room
+    bot.spawns.start(123, 3, by="Sam")
+    msg, latest = incoming(ctx, 81)
+    await bot.receive_message(msg, incoming(ctx, 78)[1] + latest)
+    assert json.loads(requests[0].content)["messages"][1:] == [{"role": "user", "content": "hello 81"}]
+    assert bot.spawns.active() == {123: 2}
 
 
 @pytest.mark.parametrize(
     ("truncated", "visible_reply"),
-    [("", "hello"), ("<think>private draft", "private draft</think>\n\nRelic: hello")],
+    [
+        ("", "hello"),
+        ("<think>private draft", "private draft</think>\n\nRelic: hello"),
+        ("[me]", "[relic] hello"),
+    ],
 )
 async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_reply(
     room, monkeypatch, caplog, truncated, visible_reply
@@ -189,18 +238,19 @@ async def test_reasoning_uses_completion_budget_but_only_visible_text_spends_a_r
 
     monkeypatch.setattr(bot._client, "post", complete)
     await cog.spawn_command.callback(cog, ctx, "10", initial_prompt="relic")
+    await bot.receive_message(*incoming(ctx, 78))
     assert len(limits) == 1
     assert "finish=length" in caplog.text
     hook.send.assert_not_awaited()
     assert bot.spawns.active() == {123: 10}
-    result = await bot.receive_message(*incoming(ctx, 78))
+    result = await bot.receive_message(*incoming(ctx, 79))
     assert result["text"] == "hello"
     assert hook.send.await_args.args == ("hello",)
     assert "private draft" not in caplog.text
     assert bot.spawns.active() == {123: 9}
 
 
-async def test_visit_replaced_during_opening_drops_old_answer(room):
+async def test_visit_replaced_during_first_reply_drops_old_answer(room):
     bot, _, ctx, hook, _ = room
     started, release = asyncio.Event(), asyncio.Event()
 
@@ -209,8 +259,10 @@ async def test_visit_replaced_during_opening_drops_old_answer(room):
         await release.wait()
 
     bot.typing_tracker.wait_until_quiet.side_effect = waiting
-    task = asyncio.create_task(bot.spawn(ctx, 10))
+    await bot.spawn(ctx, 10)
+    task = asyncio.create_task(bot.receive_message(*incoming(ctx, 78)))
     await asyncio.wait_for(started.wait(), timeout=5)
+    ctx.message.id = 79
     await bot.spawn(ctx, 3)
     release.set()
     await task

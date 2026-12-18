@@ -265,10 +265,18 @@ def chat_lines(history: list[ConversationTurn], count: int, *, include_images: b
     return lines
 
 
+@dataclass(eq=False, slots=True)
+class Visit:
+    """Identity for cancellation and delivery. Restored visits have no known start ID."""
+
+    after_message_id: int | None = None
+
+
 class VisitingBot:
     """Shared channel visits, cancellation and webhook delivery for named guests."""
 
     avatar_file: Path | None = None
+    wait_for_new_chat = False
 
     def __init__(self, bot: commands.Bot, coordinator: Any, typing_tracker: Any, settings: JevBotSettings):
         self.bot = bot
@@ -278,7 +286,7 @@ class VisitingBot:
         self.whitelist_channels: set[int] = set(self.settings.channels)
         self.spawns = JevSpawns(bot=self.settings.name)
         self._spawned: dict[int, int] | None = None  # channel -> replies left; loaded on first use
-        self._visit_ids: dict[int, object] = {}
+        self._visit_ids: dict[int, Visit] = {}
         self._visit_locks: dict[int, asyncio.Lock] = {}
         self._webhooks: dict[int, discord.Webhook | None] = {}
         self._active: dict[int, asyncio.Task] = {}
@@ -292,7 +300,7 @@ class VisitingBot:
         return False
 
     async def _respond_to_history(
-        self, message: discord.Message, history: list[ConversationTurn], *, visit: object | None
+        self, message: discord.Message, history: list[ConversationTurn], *, visit: Visit | None
     ) -> dict | None:
         raise NotImplementedError
 
@@ -315,7 +323,7 @@ class VisitingBot:
         return await self._answer(message, history, visit)
 
     async def _answer(
-        self, message: discord.Message, history: list[ConversationTurn], visit: object | None
+        self, message: discord.Message, history: list[ConversationTurn], visit: Visit | None
     ) -> dict | None:
         """Reply to the history in ``message``'s channel, replacing a reply already under way there.
 
@@ -351,7 +359,7 @@ class VisitingBot:
         """Channels Jev was spawned into -> replies it has left there (read from the DB once)."""
         if self._spawned is None:
             self._spawned = self.spawns.active()
-            self._visit_ids.update({channel_id: object() for channel_id in self._spawned})
+            self._visit_ids.update({channel_id: Visit() for channel_id in self._spawned})
             if self._spawned:
                 _LOG.info("%s is still visiting %s (channel: replies left)", self.settings.name, self._spawned)
         return self._spawned
@@ -372,8 +380,13 @@ class VisitingBot:
             visiting = channel.id in self.spawned
             await asyncio.to_thread(self.spawns.start, channel.id, replies, by=get_display_name(ctx.author))
             self.spawned[channel.id] = replies
-            visit = self._visit_ids[channel.id] = object()
+            visit = self._visit_ids[channel.id] = Visit(ctx.message.id)
         _LOG.info("%s spawned in %s by %s for %d replies", name, channel.id, ctx.author, replies)
+        if self.wait_for_new_chat:
+            # Also avoid injecting a status message into the new context on respawn.
+            with contextlib.suppress(discord.HTTPException):
+                await ctx.message.add_reaction(SPAWNED_REACTION)
+            return
         if visiting:
             await ctx.send(f"**{name}** is already here; it has {replies} replies left now.")
             return
@@ -390,7 +403,7 @@ class VisitingBot:
             self._visit_ids.pop(channel.id, None)
         return True
 
-    async def _join(self, message: discord.Message, visit: object) -> None:
+    async def _join(self, message: discord.Message, visit: Visit) -> None:
         """Jev's first reply after being spawned (by ``message``): to whatever was being said."""
         channel = message.channel
         history = await self.coordinator.recent_history(channel)
