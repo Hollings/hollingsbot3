@@ -1,9 +1,4 @@
-"""Discord cog for creating GIFs from reply chains.
-
-This cog monitors messages for the "gif" command, which when used as a reply
-to a message in a thread, collects all images from the reply chain and combines
-them into an animated GIF.
-"""
+"""Build GIFs and MP4s from Discord image reply chains."""
 
 from __future__ import annotations
 
@@ -14,11 +9,15 @@ import io
 import logging
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import discord
 from discord.ext import commands
@@ -34,6 +33,10 @@ _log = logging.getLogger(__name__)
 THINKING_EMOJI = "\N{THINKING FACE}"
 DEFAULT_MAX_FRAMES = 30
 DEFAULT_MAX_SIDE_PX = 768
+VIDEO_MAX_SIDE = 1080
+VIDEO_FPS = 30
+VIDEO_TWEENS = 23  # 0.8 seconds between endpoints, independent of chain length
+_VIDEO_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="chain-video")
 DEFAULT_FRAME_MS = 700
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024  # fallback when the guild limit is unavailable
 DEFAULT_SCAN_LIMIT = 400
@@ -219,12 +222,7 @@ class _GifCache:
 
 
 class GifReplyChainCog(commands.Cog):
-    """Cog that creates animated GIFs from Discord reply chains.
-
-    When a user replies to a message with just "gif", this cog traverses
-    the reply chain (both ancestors and descendants), collects all image
-    attachments, and combines them into an animated GIF.
-    """
+    """Handle bare gif and vid replies in image channels."""
 
     def __init__(self, bot: commands.Bot) -> None:
         """Initialize the GIF reply chain cog.
@@ -432,7 +430,7 @@ class GifReplyChainCog(commands.Cog):
             del pending[:count]
         return images
 
-    def _scale_images(self, images: list[Image.Image]) -> list[Image.Image]:
+    def _scale_images(self, images: list[Image.Image], max_side: int | None = None) -> list[Image.Image]:
         """Scale images to fit within maximum dimension constraints.
 
         Args:
@@ -444,13 +442,14 @@ class GifReplyChainCog(commands.Cog):
         if not images:
             return []
 
+        max_side = max_side or self._max_side_px
         scaled = []
         for image in images:
             width, height = image.size
             max_dimension = max(width, height)
 
-            if max_dimension > self._max_side_px:
-                scale = self._max_side_px / float(max_dimension)
+            if max_dimension > max_side:
+                scale = max_side / float(max_dimension)
             else:
                 scale = 1.0
 
@@ -494,7 +493,7 @@ class GifReplyChainCog(commands.Cog):
 
         return canvases
 
-    def _prepare_frames(self, image_blobs: list[ChainImage]) -> list[Image.Image]:
+    def _decode_chain(self, image_blobs: list[ChainImage], max_side: int):
         scaled = []
         moves = []
         previous = None
@@ -503,7 +502,7 @@ class GifReplyChainCog(commands.Cog):
             try:
                 with Image.open(io.BytesIO(item.data)) as source:
                     image = ImageOps.exif_transpose(source).convert("RGBA")
-                    scaled.append(self._scale_images([image])[0])
+                    scaled.append(self._scale_images([image], max_side)[0])
             except Exception:
                 previous = None
                 continue
@@ -511,20 +510,90 @@ class GifReplyChainCog(commands.Cog):
             previous, previous_size = item, image.size
 
         frames = self._create_uniform_canvas(scaled)
+        return frames, [image.size for image in scaled], moves
+
+    def _prepare_frames(self, image_blobs: list[ChainImage]) -> list[Image.Image]:
+        frames, sizes, moves = self._decode_chain(image_blobs, self._max_side_px)
         count = min(12, 48 // max(1, sum(move is not None for move in moves)))
-        result = []
+        return [frame for frame, _ in self._animation_frames(frames, sizes, moves, count)]
+
+    @staticmethod
+    def _animation_frames(frames, sizes, moves, count):
+        # Stream a transition at a time so video memory stays bounded.
         for i, (frame, move) in enumerate(zip(frames, moves, strict=True)):
             if move is not None:
                 reverse = move == "out"
                 index = i if reverse else i - 1
                 wide, close = frames[index], frames[i - 1 if reverse else i]
-                w, h = scaled[index].size
+                w, h = sizes[index]
                 dx, dy = (wide.width - w) // 2, (wide.height - h) // 2
                 left, top, right, bottom = (0.25, 0.25, 0.75, 0.75) if reverse else move
                 box = (dx + left * w, dy + top * h, dx + right * w, dy + bottom * h)
-                result.extend(_zoom_frames(wide, close, box, scaled[i - 1 if reverse else i].size, count, reverse))
-            result.append(frame)
-        return result
+                for tween in _zoom_frames(wide, close, box, sizes[i - 1 if reverse else i], count, reverse):
+                    yield tween, False
+            yield frame, True
+
+    def _encode_video(self, frames, sizes, moves, limit: int) -> bytes:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg is required for vid")
+        hold = max(1, round(self._frame_ms * VIDEO_FPS / 1000))
+        length = len(frames) * hold + sum(m is not None for m in moves) * VIDEO_TWEENS
+        width, height = frames[0].size
+        # Reserve container overhead and one second of VBV buffer. Keep
+        # resolution and cadence fixed even for the longest allowed chain.
+        rate = min(12_000_000, int(limit * 8 * 0.92 / (length / VIDEO_FPS + 1)))
+        if rate < 1000:
+            return b""
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "chain.mp4"
+            args = [
+                ffmpeg,
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{width}x{height}",
+                "-r",
+                str(VIDEO_FPS),
+                "-i",
+                "pipe:0",
+                "-vf",
+                "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "3",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "17",
+                "-maxrate",
+                str(rate),
+                "-bufsize",
+                str(rate),
+                "-movflags",
+                "+faststart",
+                str(output),
+            ]
+            with subprocess.Popen(args, stdin=subprocess.PIPE) as encoder:
+                try:
+                    with encoder.stdin as pipe:
+                        for frame, endpoint in self._animation_frames(frames, sizes, moves, VIDEO_TWEENS):
+                            pixels = frame.tobytes()
+                            for _ in range(hold if endpoint else 1):
+                                pipe.write(pixels)
+                    if encoder.wait(timeout=60):
+                        raise RuntimeError("Video encoder failed")
+                finally:
+                    if encoder.poll() is None:
+                        encoder.kill()
+            return output.read_bytes() if output.stat().st_size <= limit else b""
 
     def _resize_frames(self, frames: list[Image.Image], scale: float) -> list[Image.Image]:
         """Resize all frames by a scale factor.
@@ -653,13 +722,13 @@ class GifReplyChainCog(commands.Cog):
             return b""
 
     def _validate_gif_request(self, message: discord.Message) -> bool:
-        """Validate that a message is a valid GIF generation request.
+        """Validate that a message is a valid animation request.
 
         Args:
             message: Message to validate
 
         Returns:
-            True if the message is a valid GIF request
+            True if the message is a valid animation request
         """
         if message.author.bot:
             return False
@@ -670,7 +739,7 @@ class GifReplyChainCog(commands.Cog):
         if not self._in_allowed_channel(message):
             return False
 
-        if (message.content or "").strip().lower() != "gif":
+        if (message.content or "").strip().lower() not in {"gif", "vid"}:
             return False
 
         return message.reference is not None
@@ -690,10 +759,11 @@ class GifReplyChainCog(commands.Cog):
 
         return await self._resolve_message_reference(reference, message.channel)
 
-    def _render_chain(self, items: list[ChainImage], limit: int) -> bytes | None:
+    def _render_chain(self, items: list[ChainImage], limit: int, video: bool = False) -> bytes | None:
         # Re-read the live chain before lookup. Edits, deletions and branches
         # must not replay stale output, even when the target message is unchanged.
         key = (
+            video,
             limit,
             self._max_side_px,
             self._frame_ms,
@@ -702,22 +772,32 @@ class GifReplyChainCog(commands.Cog):
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        frames = self._prepare_frames(items)
-        if not frames:
-            return None
-        data = self._build_gif_bytes_sync(frames, limit)
+        if video:
+            frames, sizes, moves = self._decode_chain(items, VIDEO_MAX_SIDE)
+            if not frames:
+                return None
+            data = self._encode_video(frames, sizes, moves, limit)
+        else:
+            frames = self._prepare_frames(items)
+            if not frames:
+                return None
+            data = self._build_gif_bytes_sync(frames, limit)
         if data and len(data) <= limit:
             self._cache.put(key, data)
             return data
         return b""
 
-    async def _create_and_send_gif(self, message: discord.Message, target: discord.Message) -> None:
-        """Create a GIF from a reply chain and send it.
+    async def _create_and_send_animation(
+        self, message: discord.Message, target: discord.Message, *, video: bool = False
+    ) -> None:
+        """Create a GIF or video from a reply chain and send it.
 
         Args:
             message: Command message that triggered the request
             target: Target message in the reply chain
         """
+        uploading = False
+        extension = "mp4" if video else "gif"
         await self._add_reaction(message, THINKING_EMOJI)
 
         try:
@@ -730,30 +810,38 @@ class GifReplyChainCog(commands.Cog):
             limit = getattr(message.guild, "filesize_limit", None) or self._max_bytes
             if self._explicit_limit:
                 limit = min(limit, self._max_bytes)
-            gif_data = await asyncio.to_thread(self._render_chain, image_blobs, limit)
-            if gif_data is None:
+            if video:
+                data = await asyncio.get_running_loop().run_in_executor(
+                    _VIDEO_POOL, self._render_chain, image_blobs, limit, True
+                )
+            else:
+                data = await asyncio.to_thread(self._render_chain, image_blobs, limit)
+            if data is None:
                 await message.reply("Could not decode images from the reply chain.", mention_author=False)
                 return
 
-            if not gif_data:
-                await message.reply("Failed to build GIF.", mention_author=False)
+            if not data:
+                await message.reply(
+                    f"Failed to build {extension.upper()} within the upload limit.", mention_author=False
+                )
                 return
 
-            # Send result
-            await message.reply(
-                file=discord.File(io.BytesIO(gif_data), filename="reply_chain.gif"), mention_author=False
-            )
+            with contextlib.closing(discord.File(io.BytesIO(data), filename=f"reply_chain.{extension}")) as attachment:
+                uploading = True
+                await message.reply(file=attachment, mention_author=False)
 
         except Exception as exc:
-            _log.exception("GIF chain creation failed: %s", exc)
+            _log.exception("%s chain creation failed: %s", extension, exc)
+            if uploading:
+                return  # The upload may have succeeded despite a lost acknowledgement.
             with contextlib.suppress(Exception):
-                await message.reply("Error creating GIF from reply chain.", mention_author=False)
+                await message.reply(f"Error creating {extension.upper()} from reply chain.", mention_author=False)
         finally:
             await self._remove_reaction(message, THINKING_EMOJI)
 
     @commands.Cog.listener("on_message")
     async def on_message(self, message: discord.Message) -> None:
-        """Listen for "gif" commands in replies and generate GIFs from chains.
+        """Listen for bare gif and vid replies.
 
         Args:
             message: Message received from Discord
@@ -765,7 +853,7 @@ class GifReplyChainCog(commands.Cog):
         if target is None:
             return
 
-        await self._create_and_send_gif(message, target)
+        await self._create_and_send_animation(message, target, video=message.content.strip().lower() == "vid")
 
 
 async def setup(bot: commands.Bot) -> None:

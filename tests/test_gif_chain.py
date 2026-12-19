@@ -1,8 +1,12 @@
 import hashlib
+import json
+import shutil
+import subprocess
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from PIL import Image
 
 from hollingsbot.cogs.gif_chain import ChainImage, GifReplyChainCog
@@ -189,6 +193,51 @@ async def test_guild_limit_and_explicit_ceiling_are_request_local(monkeypatch):
         cog._render_chain = Mock(return_value=b"encoded")
         msg = AsyncMock()
         msg.guild.filesize_limit = 10485760
-        await cog._create_and_send_gif(msg, Mock())
+        await cog._create_and_send_animation(msg, Mock())
         assert cog._render_chain.call_args.args[1] == expected
         msg.reply.assert_awaited_once()
+
+
+async def test_vid_reply_routes_to_mp4_once_even_on_timeout():
+    cog = GifReplyChainCog(Mock())
+    cog._allowed_channel_ids = set()
+    cog._get_target_message = AsyncMock(return_value=Mock())
+    cog._collect_chain_images = AsyncMock(return_value=[ChainImage(b"source")])
+    cog._render_chain = Mock(return_value=b"encoded")
+    msg = AsyncMock()
+    msg.guild.filesize_limit = 10485760
+    msg.author.bot = False
+    msg.content = "vid please"
+    await cog.on_message(msg)
+    msg.reply.assert_not_awaited()
+    msg.content = " VID "
+    msg.reply.side_effect = TimeoutError()
+    await cog.on_message(msg)
+    msg.reply.assert_awaited_once()
+    assert msg.reply.await_args.kwargs["file"].filename == "reply_chain.mp4"
+    assert cog._render_chain.call_args.args[-1] is True
+    msg.remove_reaction.assert_awaited_once()
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg unavailable")
+def test_video_preserves_full_zoom_cadence_and_separate_cache(tmp_path):
+    cog = GifReplyChainCog(Mock())
+    cog._frame_ms = 700
+    items = [ChainImage(png("red"))]
+    for i in range(6):
+        items.append(ChainImage(png("blue" if i % 2 else "green"), command="zoom in" if i % 2 else "zoom out"))
+    limit = 2_000_000
+    assert cog._render_chain(items, limit).startswith(b"GIF")
+    data = cog._render_chain(items, limit, video=True)
+    assert 0 < len(data) <= limit
+    output = tmp_path / "chain.mp4"
+    output.write_bytes(data)
+    result = subprocess.check_output(
+        [shutil.which("ffprobe"), "-v", "error", "-count_frames", "-show_streams", "-of", "json", str(output)]
+    )
+    (stream,) = json.loads(result)["streams"]
+    assert stream["codec_name"] == "h264"
+    assert stream["pix_fmt"] == "yuv420p"
+    assert stream["avg_frame_rate"] == "30/1"
+    assert int(stream["nb_read_frames"]) == 7 * 21 + 6 * 23
+    assert cog._render_chain(items, 10, video=True) == b""

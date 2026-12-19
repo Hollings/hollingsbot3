@@ -53,6 +53,12 @@ It uses the uploaded bytes after compression for both editing and GIF matching.
 If a send times out, the bot stops the chain and releases unused holds.
 Restart recovery and replay never regenerate or resend the unfinished levels.
 
+For `gif` and `vid`, Discord reply history owns the chain. The bot reads it
+again before checking its format-specific cache. A single video worker streams
+frames into FFmpeg. Only a finished file within the upload limit can be sent.
+An ambiguous upload timeout never triggers a second send. These commands
+have no durable queue or charge. A fresh command can render again after restart.
+
 Replicate prediction responses may contain `version: null`. The image client
 normalizes this unavailable metadata before SDK validation on create and polling;
 it never resubmits the paid POST to recover a parsing error. Other schema errors

@@ -386,7 +386,7 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 
 ### 5. GIF Chain (`src/hollingsbot/cogs/gif_chain.py`)
 
-**Purpose**: Create animated GIFs from image reply chains.
+Reply with `gif` for an animated GIF or `vid` for an H.264 MP4. Both follow the same chain of up to 30 images by default. Video keeps 30 fps and up to 1080 pixels on the long side. Each zoom gets 0.8 seconds of motion regardless of chain length. Docker includes FFmpeg. Local runs need FFmpeg with libx264 on PATH.
 
 **Key Features**:
 - **Reply chain traversal** - Walks both ancestors (backward) and descendants (forward) to collect all images
@@ -406,8 +406,8 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
   - `_scan_limit: int` - How many recent messages to scan for reply chains
 
 **Key Methods**:
-- `on_message(message)` - Listen for "gif" command in replies
-- `_validate_gif_request(message)` - Check message is valid GIF request
+- `on_message(message)` - Listen for bare `gif` and `vid` replies
+- `_validate_gif_request(message)` - Check eligibility for either animation format
 - `_collect_chain_images(start_msg)` - Walk reply chain and collect images
 - `_collect_ancestor_messages(start, seen)` - Walk backward to root of chain
 - `_collect_descendant_messages(start, seen)` - Walk forward to leaf of chain
@@ -417,7 +417,7 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 - `_build_gif_bytes(frames)` - Encode GIF with adaptive compression
 - `_encode_gif(frames, palette_size)` - Quantize and save as GIF
 - `_resize_frames(frames, scale)` - Scale all frames by factor
-- `_create_and_send_gif(message, target)` - Main GIF creation workflow
+- `_create_and_send_animation(message, target)` - Render and upload the requested format
 
 **Compression Strategies**:
 - **Scale factors**: [1.0, 0.85, 0.72, 0.6, 0.5, 0.4, 0.33]
