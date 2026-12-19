@@ -72,6 +72,7 @@ _DEFAULT_OUTPAINT_PROMPT_TIMEOUT = 30.0
 _DEFAULT_CELERY_POLL_INTERVAL = 0.5
 _HISTORY_SEARCH_LIMIT = 10
 _MAX_FILENAME_LENGTH = 32
+_MAX_ZOOM_STEPS = 10
 _MAX_PROMPT_LENGTH = 10000  # Maximum allowed prompt length to prevent abuse
 
 
@@ -178,6 +179,7 @@ class GeneratorSpec:
 
 @dataclass
 class _ImageRequestProgress:
+    next_zoom: tuple[discord.Message, bytes] | None = None
     prompt_ids: list[int] = field(default_factory=list)
     working_reactions: set[str] = field(default_factory=lambda: {THINKING})
 
@@ -1026,6 +1028,7 @@ class ImageGenCog(commands.Cog):
         *,
         prompt_ids: list[int] | None = None,
         price_per_variant: float | None = None,
+        zoom_progress: _ImageRequestProgress | None = None,
     ) -> int:
         """
         Process generation results and send them to Discord.
@@ -1087,12 +1090,15 @@ class ImageGenCog(commands.Cog):
                         f"All generated images exceed Discord limit (>{limit_bytes} bytes) even after compression."
                     )
 
+                # Keep the exact upload (including any compression) for the next
+                # crop and its GIF source digest. Discord closes files on send.
+                upload = files[0].fp.getvalue() if zoom_progress is not None else None
                 # Send files
                 if not mark("delivering"):
                     continue  # Closed by recovery; never send from a terminal state.
                 sending = True
                 if skip_caption:  # Edit/outpaint mode
-                    await reply_target.reply(files=files, mention_author=False)
+                    sent = await reply_target.reply(files=files, mention_author=False)
                 else:  # Regular generation
                     await message.channel.send(files=files)
                 delivered += 1
@@ -1106,6 +1112,9 @@ class ImageGenCog(commands.Cog):
                         # Discord has the image; do not report it as failed or resend it.
                         with suppress(Exception):
                             mark("outcome_unknown")
+                        continue
+                if zoom_progress is not None and upload is not None and skip_caption:
+                    zoom_progress.next_zoom = (sent, upload)
 
             except Exception as exc:
                 _log.exception("Post-processing failed: %s", exc)
@@ -1178,6 +1187,24 @@ class ImageGenCog(commands.Cog):
         # Parse seed and clean prompt
         raw_prompt, seed = self._parse_seed_from_prompt(raw_prompt)
 
+        steps = 1
+        if spec.zoom_in or spec.zoom_tag:
+            raw_prompt = raw_prompt.removeprefix(":").strip()
+            token = r"x([+-]?\d+(?:\.\d+)?)"
+            multiplier = re.match(token + r"(?=\s|$)", raw_prompt, re.I) or re.search(
+                r"\s" + token + r"$", raw_prompt, re.I
+            )
+            if multiplier:
+                value = multiplier[1]
+                if not value.isdecimal() or len(value) > 2 or not 1 <= int(value) <= _MAX_ZOOM_STEPS:
+                    await self._react(message, FAILURE)
+                    await self._send_error_message(message, f"Choose a zoom multiplier from x1 to x{_MAX_ZOOM_STEPS}.")
+                    return
+                steps = int(value)
+                raw_prompt = (raw_prompt[: multiplier.start()] + raw_prompt[multiplier.end() :]).strip()
+                if spec.zoom_in:
+                    raw_prompt = re.sub(r"^on\b\s*", "", raw_prompt, flags=re.I)
+
         # Use default prompt if user provided none and spec has one
         if not raw_prompt and spec.default_prompt:
             raw_prompt = spec.default_prompt
@@ -1208,7 +1235,7 @@ class ImageGenCog(commands.Cog):
             raw_prompt = "placeholder"
 
         # Expand prompt list syntax
-        prompts = [raw_prompt] if spec.zoom_in else self._expand_prompt_list(raw_prompt)
+        prompts = [raw_prompt] * steps if spec.zoom_in or steps > 1 else self._expand_prompt_list(raw_prompt)
 
         # Collect images for edit/outpaint modes
         is_edit_mode = spec.mode == "edit"
@@ -1221,7 +1248,6 @@ class ImageGenCog(commands.Cog):
             images, _ = await self._collect_images_for_editing(message, search_history=False)
             all_edit_images = images[:1]
 
-        do_edit = bool(all_edit_images) and is_edit_mode
         do_outpaint = bool(all_edit_images) and is_outpaint
         reply_target = history_source or message
 
@@ -1287,6 +1313,54 @@ class ImageGenCog(commands.Cog):
             await self._send_error_message(message, error_msg)
             return
 
+        # Ordinary variants run together. A zoom depends on the previous
+        # acknowledged reply, so submit only one reserved variant at a time.
+        for index in range(steps):
+            last = index == steps - 1
+            progress.next_zoom = None
+            success = await self._run_reserved_batch(
+                message,
+                raw_prompt,
+                spec,
+                progress,
+                seed,
+                reply_target,
+                prompts if steps == 1 else [prompts[index]],
+                prompt_ids if steps == 1 else [prompt_ids[index]],
+                per_image_cost,
+                all_edit_images,
+                outpaint_mask,
+                first=index == 0,
+                last=last,
+            )
+            if not success or (not last and progress.next_zoom is None):
+                await self._react(message, FAILURE)
+                return
+            if progress.next_zoom is not None:
+                reply_target, image = progress.next_zoom
+                all_edit_images = [image]
+        await self._react(message, SUCCESS)
+
+    async def _run_reserved_batch(
+        self,
+        message: discord.Message,
+        raw_prompt: str,
+        spec: GeneratorSpec,
+        progress: _ImageRequestProgress,
+        seed: int,
+        reply_target: discord.Message,
+        prompts: list[str],
+        prompt_ids: list[int],
+        per_image_cost: float,
+        all_edit_images: list[bytes],
+        outpaint_mask: bytes | None,
+        *,
+        first: bool,
+        last: bool,
+    ) -> bool:
+        do_edit = spec.mode == "edit"
+        do_outpaint = spec.mode == "outpaint"
+        is_gif = (spec.model_options or {}).get("output_format") == "gif"
         original_prompts = prompts
         if spec.zoom_in or spec.zoom_tag:
             source_digest = hashlib.sha256(all_edit_images[0]).hexdigest()[:16]
@@ -1295,11 +1369,10 @@ class ImageGenCog(commands.Cog):
                 crop, (x, y, side) = await zoom_crop(all_edit_images[0], raw_prompt)
             except Exception:
                 _log.warning("Zoom targeting failed for %s", message.id, exc_info=True)
-                await self._react(message, FAILURE)
                 await self._send_error_message(
                     message, "I couldn't locate that detail. Try another image or description."
                 )
-                return
+                return False
             spec = replace(spec, zoom_tag=f"in_{x}_{y}_{side}")
             all_edit_images = [crop]
             prompts = [
@@ -1343,18 +1416,20 @@ class ImageGenCog(commands.Cog):
             )
         )
 
-        thematic_emoji_task = asyncio.create_task(self._get_thematic_emoji(raw_prompt))
+        tasks = [generation_task]
         try:
             # Both child tasks belong to this request, including when it is
             # cancelled while the placeholder reaction is being replaced.
-            with suppress(Exception):
-                themed = await thematic_emoji_task
-                if themed and themed != working_emoji:
-                    progress.working_reactions.add(themed)
-                    await self._react(message, themed)
-                    await self._react(message, working_emoji, remove=True)
-                    progress.working_reactions.discard(working_emoji)
-                    working_emoji = themed
+            if first:
+                thematic_emoji_task = asyncio.create_task(self._get_thematic_emoji(raw_prompt))
+                tasks.append(thematic_emoji_task)
+                with suppress(Exception):
+                    themed = await thematic_emoji_task
+                    if themed and themed != THINKING:
+                        progress.working_reactions.add(themed)
+                        await self._react(message, themed)
+                        await self._react(message, THINKING, remove=True)
+                        progress.working_reactions.discard(THINKING)
 
             results = await generation_task
             # Keep user-facing captions concise; the provider gets the art direction.
@@ -1363,10 +1438,10 @@ class ImageGenCog(commands.Cog):
                 for original, result in zip(original_prompts, results, strict=True)
             ]
         finally:
-            for task in (generation_task, thematic_emoji_task):
+            for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(generation_task, thematic_emoji_task, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
 
         # Process and send results
         for prompt_id, result in zip(prompt_ids, results, strict=False):
@@ -1382,8 +1457,9 @@ class ImageGenCog(commands.Cog):
             reply_target,
             prompt_ids=prompt_ids,
             price_per_variant=per_image_cost,
+            zoom_progress=None if last else progress,
         )
-        await self._react(message, SUCCESS if delivered == len(prompts) else FAILURE)
+        return delivered == len(prompts)
 
     def _in_image_scope(self, message: discord.Message) -> bool:
         if message.guild is None:

@@ -47,6 +47,12 @@ The delivered attachment filename carries the zoom direction, source digest
 and optional crop coordinates. GIF assembly reads these without a second
 write or provider request. A mismatched source falls back to an ordinary cut.
 
+A zoom multiplier reserves all levels under the original Discord request.
+Each level starts only after the preceding reply is acknowledged and settled.
+It uses the uploaded bytes after compression for both editing and GIF matching.
+If a send times out, the bot stops the chain and releases unused holds.
+Restart recovery and replay never regenerate or resend the unfinished levels.
+
 Replicate prediction responses may contain `version: null`. The image client
 normalizes this unavailable metadata before SDK validation on create and polling;
 it never resubmits the paid POST to recover a parsing error. Other schema errors

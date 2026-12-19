@@ -279,7 +279,8 @@ Each cog is a modular feature. This section documents each cog's purpose, implem
 - **Prefix-based routing** - Different prefixes → different generators via `image_gen_config.json`
 - **Image editing** - Send `edit: prompt` with image attachment/reply to modify images
 - **Close-ups** - Reply to an image or attach one with `zoom in on the dog's nose`. Bare `zoom in` lets Jev pick an interesting detail. The editor enhances a square spanning 20% of the first image's shorter side, so fine details are reconstructed.
-- **Outpainting** - Send `zoom out` command to expand image context (uses LLM to generate descriptive prompt)
+- **Zoom out** - Reply with `zoom out` to expand the scene.
+- **Zoom chains** - Try `zoom in x5`, `zoom in x3 on the dog's nose`, or `zoom out x4`. Each step replies to the previous image. Reply `gif` to the last one to animate the chain. The bot reserves the cost of 1–10 steps up front and charges per confirmed delivery.
 - **Prompt expansion** - `<a, b, c>` syntax generates multiple images
 - **Seed parsing** - `{seed} prompt` syntax for reproducibility
 - **Daily limits** - Per-user daily free budget with credit overflow

@@ -264,3 +264,98 @@ async def test_zoom_invalid_location_releases_budget(cog, monkeypatch):
     cog._execute_generation_tasks.assert_not_awaited()
     cog._send_error_message.assert_awaited_once()
     assert cog._cost_tracker.can_afford(1, cog._daily_free_budget)[0]
+
+
+@pytest.mark.parametrize("command", ["zoom in x5", "zoom in X5 on nose", "zoom in on nose x5", "zoom out x5"])
+async def test_zoom_multiplier_builds_gif_reply_chain(cog, monkeypatch, command):
+    from hollingsbot.cogs.gif_chain import GifReplyChainCog, _transition
+
+    cog._cfg_path = images._DEFAULT_CONFIG_PATH
+    prompt, spec = cog._split_prompt(command)
+    msg = message()
+    msg.content = command
+    msg.attachments = [SimpleNamespace(content_type="image/png", read=AsyncMock(return_value=b"source"))]
+    nodes = {msg.id: msg}
+    msg.channel.fetch_message = AsyncMock(side_effect=nodes.__getitem__)
+
+    def add_reply(parent):
+        async def send(*, files, mention_author):
+            assert not mention_author
+            (file,) = files
+            child = message(user=2)
+            child.id = parent.id + 1
+            child.channel = msg.channel
+            child.content = ""
+            child.reference = SimpleNamespace(message_id=parent.id)
+            child.attachments = [
+                SimpleNamespace(
+                    content_type="image/png", filename=file.filename, read=AsyncMock(return_value=file.fp.getvalue())
+                )
+            ]
+            child.reply = add_reply(child)
+            nodes[child.id] = child
+            return child
+
+        return send
+
+    msg.reply = add_reply(msg)
+    cog._react = AsyncMock()
+    cog._get_thematic_emoji = AsyncMock(return_value=None)
+    cog._collect_images_for_editing = AsyncMock(return_value=([b"source"], None))
+    crop = AsyncMock(return_value=(b"crop", (10, 20, 20)))
+    monkeypatch.setattr(images, "zoom_crop", crop)
+    # Force compression so the bytes posted to Discord differ from provider output.
+    msg.guild = SimpleNamespace(filesize_limit=10)
+    monkeypatch.setattr(images, "compress_image_to_fit", lambda data, limit: (data[-1:], "png"))
+    cog._execute_generation_tasks = AsyncMock(
+        side_effect=[[("edit", [b"provider-result" + bytes([i])])] for i in range(5)]
+    )
+    await cog._generate_for_user(msg, prompt, spec)
+    await cog._generate_for_user(msg, prompt, spec)
+    assert cog._execute_generation_tasks.await_count == 5
+    assert cog._cost_tracker.get_history(1)[0]["total_cost"] == pytest.approx(0.0075)
+    gif = GifReplyChainCog(SimpleNamespace(user=SimpleNamespace(id=2)))
+    gif._find_direct_reply = AsyncMock(return_value=None)
+    chain = await gif._collect_chain_images(nodes[msg.id + 5])
+    assert [item.data for item in chain] == [b"source", *(bytes([i]) for i in range(5))]
+    for i, previous in enumerate(chain[:-1]):
+        args = cog._execute_generation_tasks.await_args_list[i].args
+        move = _transition(chain[i + 1], previous, (100, 100))
+        if spec.zoom_in:
+            assert crop.await_args_list[i].args == (previous.data, "nose" if "nose" in command else spec.default_prompt)
+            assert args[4] == [b"crop"]
+            assert move == (0.1, 0.2, 0.3, 0.4)
+        else:
+            assert args[4] == [previous.data]
+            assert args[1] == [spec.default_prompt]
+            assert move == "out"
+
+
+async def test_zoom_chain_stops_on_failed_second_delivery(cog):
+    cog._cfg_path = images._DEFAULT_CONFIG_PATH
+    prompt, spec = cog._split_prompt("zoom out x5")
+    msg = message()
+    child = message()
+    msg.reply.return_value = child
+    child.reply.side_effect = TimeoutError()
+    cog._react = AsyncMock()
+    cog._send_error_message = AsyncMock()
+    cog._get_thematic_emoji = AsyncMock(return_value=None)
+    cog._collect_images_for_editing = AsyncMock(return_value=([b"source"], None))
+    cog._execute_generation_tasks = AsyncMock(return_value=[("edit", [b"result"])])
+    await cog._generate_for_user(msg, prompt, spec)
+    await cog._generate_for_user(msg, prompt, spec)
+    assert cog._execute_generation_tasks.await_count == 2
+    assert cog._cost_tracker.get_history(1)[0]["total_cost"] == pytest.approx(0.0015)
+    assert cog._cost_tracker.can_afford(1, cog._daily_free_budget - 0.0015)[0]
+
+
+@pytest.mark.parametrize("command", ["zoom in x0", "zoom out x11", "zoom in x1.5"])
+async def test_invalid_zoom_multiplier_rejected_before_lookup(cog, command):
+    cog._cfg_path = images._DEFAULT_CONFIG_PATH
+    cog._react = AsyncMock()
+    cog._send_error_message = AsyncMock()
+    cog._collect_images_for_editing = AsyncMock()
+    await cog._generate_for_user(message(), *cog._split_prompt(command))
+    cog._collect_images_for_editing.assert_not_awaited()
+    cog._send_error_message.assert_awaited_once()
