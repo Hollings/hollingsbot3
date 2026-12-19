@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -130,7 +131,9 @@ async def test_ten_replies_start_with_new_chat_if_no_history_and_ignore_own_webh
     persona = payload["messages"][0]
     assert persona["role"] == "system"
     assert "Relic" in persona["content"]
-    assert "1999" not in persona["content"]
+    assert datetime.now(timezone.utc).strftime("%B %Y") in persona["content"]
+    assert "last memories are from December 1999" in persona["content"]
+    assert "Believe them" in persona["content"]
     assert "new year" not in persona["content"].lower()
     assert ctx.channel.create_webhook.await_args.kwargs["name"] == "Relic"
     assert hook.send.await_args.kwargs["username"] == "Relic"
