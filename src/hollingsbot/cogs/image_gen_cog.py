@@ -368,7 +368,7 @@ class ImageGenCog(commands.Cog):
             prefix_display = f"`{prefix}`" if prefix else "(default)"
             mode_display = f" / mode={spec.mode}" if getattr(spec, "mode", "generate") != "generate" else ""
             price = spec.price_per_image if spec.price_per_image is not None else self._default_price
-            price_display = f" / ${price:.3f}" if price < 0.01 else f" / ${price:.2f}"
+            price_display = f" / ${price:.4f}".rstrip("0") if 0 < price < 0.01 else f" / ${price:.2f}"
             chain: list[str] = []
             fallback = spec.fallback
             while fallback is not None:

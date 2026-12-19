@@ -164,7 +164,14 @@ class ReplicateImageGenerator(ImageGeneratorAPI):
         return "openai/gpt-image" in m or "gpt-image-1" in m
 
     async def _run_model(self, inputs: dict[str, Any]) -> Any:
-        if self.model.lower().split(":", 1)[0] == "black-forest-labs/flux-3.1-image":
+        model = self.model.lower().split(":", 1)[0]
+        if model == "prunaai/p-image-2":
+            inputs["mode"] = self.quality
+            if "image_input" in inputs:
+                inputs["images"] = inputs.pop("image_input")
+            if self.aspect_ratio:
+                inputs["aspect_ratio"] = self.aspect_ratio
+        if model == "black-forest-labs/flux-3.1-image":
             # Provider mode is independent of the bot's generate/edit mode.
             inputs.setdefault("mode", "fast" if self.quality == "fast" else "quality")
         try:

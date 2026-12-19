@@ -375,3 +375,36 @@ class TestCollectAll:
     async def test_unrecognized_returns_empty(self):
         gen = _make_gen(model="bytedance/seedream-4.5")
         assert await gen._collect_all(42) == []
+
+
+@pytest.mark.parametrize("command,ratio", [("zoom in", "1:1"), ("zoom out", "match_input_image")])
+@pytest.mark.parametrize("method", ["generate", "generate_many"])
+async def test_zoom_edits_use_pruna_cost_mode(command, ratio, method):
+    from hollingsbot.cogs.image_gen_cog import spec_from_dict
+
+    config = Path(__file__).parents[1] / "src/hollingsbot/image_gen_config.json"
+    spec = spec_from_dict(json.loads(config.read_text())[command])
+    assert spec.mode == "edit"
+    assert spec.price_per_image == 0.0015
+    gen = get_image_generator(
+        spec.api, spec.model, quality=spec.quality, aspect_ratio=spec.aspect_ratio, model_options=spec.model_options
+    )
+    source = _png_bytes(205, 205)
+
+    async def run(model, input):
+        assert model == "prunaai/p-image-2"
+        (upload,) = input.pop("images")
+        assert upload.read() == source
+        assert input == {
+            "mode": "cost",
+            "megapixels": 1,
+            "aspect_ratio": ratio,
+            "output_format": "png",
+            "prompt": "enhance",
+            "seed": 412,
+        }
+        return [b"edited"]
+
+    gen._client.async_run = run
+    result = await getattr(gen, method)("enhance", image_input=[source], seed=412, output_format="png")
+    assert result == (b"edited" if method == "generate" else [b"edited"])

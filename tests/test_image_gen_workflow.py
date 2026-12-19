@@ -245,7 +245,7 @@ async def test_zoom_targets_original_once_and_sends_only_crop(cog, monkeypatch, 
     with Image.open(BytesIO(crop)) as result:
         assert result.size == (200, 200)
         assert result.getcolors() == [(40000, (0, 0, 255, 255))]
-    assert cog._cost_tracker.get_history(1)[0]["total_cost"] == pytest.approx(0.04)
+    assert cog._cost_tracker.get_history(1)[0]["total_cost"] == pytest.approx(0.0015)
 
 
 async def test_zoom_invalid_location_releases_budget(cog, monkeypatch):
