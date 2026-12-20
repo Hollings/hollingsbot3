@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -26,6 +27,15 @@ _LOG = logging.getLogger(__name__)
 MAX_CONTENT_PREVIEW_LENGTH = 800
 MAX_FORWARD_MESSAGE_LENGTH = 1900
 SEEN_MESSAGE_CACHE_SIZE = 2048
+REACTION_GRACE_SECONDS = 60
+
+
+def _emoji_key(emoji: str | discord.Emoji | discord.PartialEmoji) -> int | str:
+    return emoji if isinstance(emoji, str) else emoji.id or str(emoji)
+
+
+def _reaction_key(payload: discord.RawReactionActionEvent) -> tuple[int, int, int | str, discord.enums.ReactionType]:
+    return payload.message_id, payload.user_id, _emoji_key(payload.emoji), payload.type
 
 
 def _parse_channel_ids(raw: str | None) -> set[int]:
@@ -81,6 +91,7 @@ class Starboard(commands.Cog):
         self.ignore_channel_ids = _parse_channel_ids(os.getenv("STARBOARD_IGNORE_CHANNELS"))
         self.whitelist_channel_ids = _parse_channel_ids(os.getenv("STARBOARD_WHITELIST_CHANNEL_IDS"))
         self._seen_message_ids: deque[int] = deque(maxlen=SEEN_MESSAGE_CACHE_SIZE)
+        self._pending: dict[tuple[int, int, int | str, discord.enums.ReactionType], object] = {}
 
         if self.starboard_channel_id is None:
             _LOG.warning("Starboard cog loaded without STARBOARD_CHANNEL_ID; cog idle.")
@@ -241,6 +252,25 @@ class Starboard(commands.Cog):
         except Exception:
             _LOG.exception("Failed to record starboard entry for message %s", message.id)
 
+    def cog_unload(self) -> None:
+        self._pending.clear()
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
+        self._pending.pop(_reaction_key(payload), None)
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
+        for key in list(self._pending):
+            if key[0] == payload.message_id:
+                del self._pending[key]
+
+    @commands.Cog.listener()
+    async def on_raw_reaction_clear_emoji(self, payload: discord.RawReactionClearEmojiEvent) -> None:
+        for key in list(self._pending):
+            if key[0] == payload.message_id and key[2] == _emoji_key(payload.emoji):
+                del self._pending[key]
+
     @commands.Cog.listener("on_raw_reaction_add")
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
         """Handle reaction additions and repost eligible messages to starboard.
@@ -258,7 +288,23 @@ class Starboard(commands.Cog):
         if not self._is_valid_reactor(payload):
             return
 
-        # Resolve and validate origin channel
+        if payload.message_id in self._seen_message_ids:
+            return
+        # Register before the first await. A remove followed by a new add
+        # gets a fresh minute, even if the original lookup is still running.
+        key = _reaction_key(payload)
+        if key in self._pending:
+            return
+        token = self._pending[key] = object()
+        try:
+            await asyncio.sleep(REACTION_GRACE_SECONDS)
+            if self._pending.get(key) is token and payload.message_id not in self._seen_message_ids:
+                await self._check_and_post(payload, token)
+        finally:
+            if self._pending.get(key) is token:
+                del self._pending[key]
+
+    async def _check_and_post(self, payload: discord.RawReactionActionEvent, token: object) -> None:
         origin_channel = await self._resolve_channel(payload.channel_id)
         if origin_channel is None:
             return
@@ -272,17 +318,32 @@ class Starboard(commands.Cog):
         if not self._is_message_eligible(message):
             return
 
-        # Mark as seen immediately - two near-simultaneous reactions would
-        # otherwise both pass the eligibility check during the awaits below
-        # and produce duplicate starboard posts.
-        self._seen_message_ids.append(message.id)
+        starboard_channel = await self._resolve_channel(self.starboard_channel_id)
+        if not self._validate_starboard_channel(starboard_channel, payload.guild_id):
+            return
 
+        # A count alone can include other users or bots. Verify the specific
+        # reactor even if a gateway disconnect hid the removal.
+        emoji = _emoji_key(payload.emoji)
+        reaction = next((r for r in message.reactions if _emoji_key(r.emoji) == emoji), None)
+        if reaction is None:
+            return
+        try:
+            async for user in reaction.users(type=payload.type):
+                if user.id == payload.user_id:
+                    break
+            else:
+                return
+        except discord.HTTPException:
+            _LOG.warning("Could not verify reaction on %s", message.id, exc_info=True)
+            return
+
+        # Check again after the last network await, then claim without yielding.
+        if self._pending.get(_reaction_key(payload)) is not token or not self._is_message_eligible(message):
+            return
+        self._seen_message_ids.append(message.id)
         sent_message = None
         try:
-            starboard_channel = await self._resolve_channel(self.starboard_channel_id)
-            if not self._validate_starboard_channel(starboard_channel, payload.guild_id):
-                return
-
             sent_message = await self._send_to_starboard(starboard_channel, message)
             if sent_message is not None:
                 self._log_starboard_entry(payload, message, starboard_channel.id, sent_message.id)

@@ -452,7 +452,7 @@ Reply with `gif` for an animated GIF or `vid` for an H.264 MP4. Both follow the 
 **Purpose**: Mirror reacted bot messages to a dedicated channel.
 
 **Key Features**:
-- **Reaction-based triggering** - Any reaction on a bot message can trigger reposting
+- **Reaction-based triggering** - A human reaction must stay on the bot message for 60 seconds. Removing it during that minute cancels the repost for that reaction.
 - **Channel filtering** - Whitelist/blacklist channels for starboard posts
 - **Duplicate prevention** - Cache tracks seen message IDs to avoid reposts
 - **Metadata logging** - Database records which reactions triggered posts and from whom
