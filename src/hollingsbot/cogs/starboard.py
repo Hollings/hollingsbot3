@@ -6,15 +6,16 @@ import asyncio
 import json
 import logging
 import os
-from collections import deque
+from collections import OrderedDict
 from contextlib import suppress
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
 
 import discord
 from discord.abc import Messageable
 from discord.ext import commands
 
-from hollingsbot.prompt_db import log_starboard_post
+from hollingsbot.prompt_db import forget_starboard_post, log_starboard_post, recent_starboard_posts
 
 if TYPE_CHECKING:
     from discord.abc import GuildChannel
@@ -27,15 +28,11 @@ _LOG = logging.getLogger(__name__)
 MAX_CONTENT_PREVIEW_LENGTH = 800
 MAX_FORWARD_MESSAGE_LENGTH = 1900
 SEEN_MESSAGE_CACHE_SIZE = 2048
-REACTION_GRACE_SECONDS = 60
+UNDO_SECONDS = 60
 
 
 def _emoji_key(emoji: str | discord.Emoji | discord.PartialEmoji) -> int | str:
     return emoji if isinstance(emoji, str) else emoji.id or str(emoji)
-
-
-def _reaction_key(payload: discord.RawReactionActionEvent) -> tuple[int, int, int | str, discord.enums.ReactionType]:
-    return payload.message_id, payload.user_id, _emoji_key(payload.emoji), payload.type
 
 
 def _parse_channel_ids(raw: str | None) -> set[int]:
@@ -90,11 +87,15 @@ class Starboard(commands.Cog):
         self.starboard_channel_id = _parse_channel_id(os.getenv("STARBOARD_CHANNEL_ID"))
         self.ignore_channel_ids = _parse_channel_ids(os.getenv("STARBOARD_IGNORE_CHANNELS"))
         self.whitelist_channel_ids = _parse_channel_ids(os.getenv("STARBOARD_WHITELIST_CHANNEL_IDS"))
-        self._seen_message_ids: deque[int] = deque(maxlen=SEEN_MESSAGE_CACHE_SIZE)
-        self._pending: dict[tuple[int, int, int | str, discord.enums.ReactionType], object] = {}
+        self._posts: OrderedDict[int, int] = OrderedDict()
+        self._locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
         if self.starboard_channel_id is None:
             _LOG.warning("Starboard cog loaded without STARBOARD_CHANNEL_ID; cog idle.")
+
+    async def cog_load(self) -> None:
+        if self.starboard_channel_id is not None:
+            self._posts.update(recent_starboard_posts(self.starboard_channel_id, SEEN_MESSAGE_CACHE_SIZE))
 
     async def _resolve_channel(self, channel_id: int) -> GuildChannel | None:
         """Resolve a channel by ID, attempting cache first then fetch.
@@ -172,7 +173,7 @@ class Starboard(commands.Cog):
         """
         if not message.author.bot:
             return False
-        return message.id not in self._seen_message_ids
+        return message.id not in self._posts
 
     def _validate_starboard_channel(self, channel: GuildChannel | None, guild_id: int) -> bool:
         """Validate that the starboard channel is usable.
@@ -252,59 +253,81 @@ class Starboard(commands.Cog):
         except Exception:
             _LOG.exception("Failed to record starboard entry for message %s", message.id)
 
-    def cog_unload(self) -> None:
-        self._pending.clear()
-
     @commands.Cog.listener()
     async def on_raw_reaction_remove(self, payload: discord.RawReactionActionEvent) -> None:
-        self._pending.pop(_reaction_key(payload), None)
+        await self._undo_if_empty(payload)
 
     @commands.Cog.listener()
     async def on_raw_reaction_clear(self, payload: discord.RawReactionClearEvent) -> None:
-        for key in list(self._pending):
-            if key[0] == payload.message_id:
-                del self._pending[key]
+        await self._undo_if_empty(payload)
 
     @commands.Cog.listener()
     async def on_raw_reaction_clear_emoji(self, payload: discord.RawReactionClearEmojiEvent) -> None:
-        for key in list(self._pending):
-            if key[0] == payload.message_id and key[2] == _emoji_key(payload.emoji):
-                del self._pending[key]
+        await self._undo_if_empty(payload)
 
-    @commands.Cog.listener("on_raw_reaction_add")
+    @staticmethod
+    async def _has_human_reaction(message: discord.Message) -> bool:
+        for reaction in message.reactions:
+            kinds = []
+            if reaction.normal_count or not reaction.burst_count:
+                kinds.append(discord.enums.ReactionType.normal)
+            if reaction.burst_count:
+                kinds.append(discord.enums.ReactionType.burst)
+            for kind in kinds:
+                async for user in reaction.users(type=kind):
+                    if not user.bot:
+                        return True
+        return False
+
+    async def _undo_if_empty(
+        self,
+        payload: discord.RawReactionActionEvent | discord.RawReactionClearEvent | discord.RawReactionClearEmojiEvent,
+    ) -> None:
+        mid = payload.message_id
+        if not payload.guild_id or not self.starboard_channel_id or (mid not in self._posts and mid not in self._locks):
+            return
+        # Use event arrival time even if a send or another removal is in flight.
+        received = discord.utils.utcnow()
+        async with self._locks.setdefault(mid, asyncio.Lock()):
+            posted = self._posts.get(mid)
+            if posted is None or (received - discord.utils.snowflake_time(posted)).total_seconds() >= UNDO_SECONDS:
+                return
+            origin = await self._resolve_channel(payload.channel_id)
+            if origin is None:
+                return
+            source = await self._fetch_message_safely(origin, mid)
+            if source is None:
+                return
+            channel = await self._resolve_channel(self.starboard_channel_id)
+            if not self._validate_starboard_channel(channel, payload.guild_id):
+                return
+            try:
+                if await self._has_human_reaction(source):
+                    return
+            except discord.HTTPException:
+                _LOG.warning("Could not verify remaining reactions on %s", mid, exc_info=True)
+                return
+            try:
+                await channel.get_partial_message(posted).delete()
+            except discord.NotFound:
+                pass  # Already deleted.
+            except discord.HTTPException:
+                _LOG.warning("Could not undo starboard post %s", posted, exc_info=True)
+                return
+            self._posts.pop(mid, None)
+            forget_starboard_post(posted)
+
+    @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
-        """Handle reaction additions and repost eligible messages to starboard.
+        if self.starboard_channel_id is None or payload.guild_id is None or not self._is_valid_reactor(payload):
+            return
+        # Serialize changes to one source, including removal during send and
+        # re-addition during delete. Other messages proceed independently.
+        async with self._locks.setdefault(payload.message_id, asyncio.Lock()):
+            if payload.message_id not in self._posts:
+                await self._check_and_post(payload)
 
-        Args:
-            payload: The raw reaction event data
-        """
-        # Early validation: starboard configured and in a guild
-        if self.starboard_channel_id is None:
-            return
-        if payload.guild_id is None:  # Ignore DMs
-            return
-
-        # Validate reactor
-        if not self._is_valid_reactor(payload):
-            return
-
-        if payload.message_id in self._seen_message_ids:
-            return
-        # Register before the first await. A remove followed by a new add
-        # gets a fresh minute, even if the original lookup is still running.
-        key = _reaction_key(payload)
-        if key in self._pending:
-            return
-        token = self._pending[key] = object()
-        try:
-            await asyncio.sleep(REACTION_GRACE_SECONDS)
-            if self._pending.get(key) is token and payload.message_id not in self._seen_message_ids:
-                await self._check_and_post(payload, token)
-        finally:
-            if self._pending.get(key) is token:
-                del self._pending[key]
-
-    async def _check_and_post(self, payload: discord.RawReactionActionEvent, token: object) -> None:
+    async def _check_and_post(self, payload: discord.RawReactionActionEvent) -> None:
         origin_channel = await self._resolve_channel(payload.channel_id)
         if origin_channel is None:
             return
@@ -338,21 +361,12 @@ class Starboard(commands.Cog):
             _LOG.warning("Could not verify reaction on %s", message.id, exc_info=True)
             return
 
-        # Check again after the last network await, then claim without yielding.
-        if self._pending.get(_reaction_key(payload)) is not token or not self._is_message_eligible(message):
-            return
-        self._seen_message_ids.append(message.id)
-        sent_message = None
-        try:
-            sent_message = await self._send_to_starboard(starboard_channel, message)
-            if sent_message is not None:
-                self._log_starboard_entry(payload, message, starboard_channel.id, sent_message.id)
-        finally:
-            # Keep duplicate protection while sending, but permit a later
-            # reaction to retry after a transient delivery or channel failure.
-            if sent_message is None:
-                with suppress(ValueError):
-                    self._seen_message_ids.remove(message.id)
+        sent_message = await self._send_to_starboard(starboard_channel, message)
+        if sent_message is not None:
+            self._posts[message.id] = sent_message.id
+            if len(self._posts) > SEEN_MESSAGE_CACHE_SIZE:
+                self._posts.popitem(last=False)
+            self._log_starboard_entry(payload, message, starboard_channel.id, sent_message.id)
 
     @staticmethod
     def _get_author_display_name(author: discord.User | discord.Member) -> str:

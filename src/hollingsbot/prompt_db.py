@@ -562,6 +562,24 @@ def recover_stale_image_jobs(max_age: timedelta = timedelta(hours=2)) -> None:
         )
 
 
+def recent_starboard_posts(channel_id: int, limit: int) -> list[tuple[int, int]]:
+    """Restore source and mirror IDs oldest first, preserving the original undo deadlines."""
+    init_db()
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT original_message_id, starboard_message_id FROM starboard_posts "
+            "WHERE starboard_channel_id = ? ORDER BY id DESC LIMIT ?",
+            (channel_id, limit),
+        ).fetchall()
+    return rows[::-1]
+
+
+def forget_starboard_post(posted_id: int) -> None:
+    """Forget just the retracted copy after Discord confirms deletion."""
+    with _connect() as conn:
+        conn.execute("DELETE FROM starboard_posts WHERE starboard_message_id = ?", (posted_id,))
+
+
 def log_starboard_post(
     *,
     guild_id: int,
