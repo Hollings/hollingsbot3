@@ -124,6 +124,12 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def cameo_chance(prefix: str = "JEV") -> float:
+    default = _env_float("JEV_CAMEO_CHANCE", 0.01)
+    chance = default if prefix == "JEV" else _env_float(f"{prefix}_CAMEO_CHANCE", default)
+    return min(1.0, max(0.0, chance))
+
+
 def _env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -220,7 +226,7 @@ class JevBotSettings:
             suggest_model=suggest_model,
             copies=_env_copies(name),
             cameo_channels=frozenset(parse_id_set(os.getenv("JEV_CAMEO_CHANNELS"))),
-            cameo_chance=min(1.0, max(0.0, _env_float("JEV_CAMEO_CHANCE", 0.01))),
+            cameo_chance=cameo_chance(),
             images=_env_flag("JEV_IMAGES", True),
         )
 
@@ -463,7 +469,7 @@ class VisitingBot:
         return bool(message.content.strip() or message.attachments)
 
     def _rolls_cameo(self, message: discord.Message) -> bool:
-        """In a cameo channel (Wendy's), a human message has a small chance of one reply from Jev."""
+        """A human message in a cameo channel can trigger one guest reply."""
         if message.channel.id not in self.settings.cameo_channels or not _is_human(message):
             return False
         if chat_utils.should_ignore_message(message.content) or not (message.content.strip() or message.attachments):
@@ -472,7 +478,7 @@ class VisitingBot:
             return False
         if self.rng.random() >= self.settings.cameo_chance:
             return False
-        _LOG.info("Jev cameo in %s on message %s", message.channel.id, message.id)
+        _LOG.info("%s cameo in %s on message %s", self.settings.name, message.channel.id, message.id)
         return True
 
     def _answers_bot(self, message: discord.Message) -> bool:

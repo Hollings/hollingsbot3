@@ -613,7 +613,8 @@ Reply with `gif` for an animated GIF or `vid` for an H.264 MP4. Both follow the 
 
 **Relic** ([General Reasoning](https://platform.gr.inc/docs), text only)
 
-- Set `RELIC_API_KEY` in the bot's `.env`. Relic uses `relic-y2k-20b-chat` directly and chats as a regular in the group, with no fixed date in the prompt.
+- Set `RELIC_API_KEY` in the bot's `.env`. Relic uses `relic-y2k-20b-chat` with the current month and memories through December 1999.
+- Relic independently uses Jev's cameo channels and probability (default 1%). Override with `RELIC_CAMEO_CHANNELS` and `RELIC_CAMEO_CHANCE`. Set the chance to 0 to disable cameos. Relic answers the triggering human message and stays for one more reply, then leaves silently. It skips bots, image-only messages and direct replies to other bots. A restart ends the cameo. A manual spawn replaces it.
 - `!spawn 10 relic` or `!spawn relic 10` brings Relic in for ten replies, including an immediate reply to the latest chat message from someone else. If there's nothing to answer, it reacts with ✅ and waits. The default is 10, with a range of 1–20. `!despawn relic` ends the visit.
 - Each spawn resets Relic's context to that one message, even during an active visit. Relic sees up to ten recent turns from there, without automatic speaker labels or quoted reply previews. Its own replies have the assistant role. A restart preserves the remaining count and starts fresh with the next message.
 - The 4,096-token ceiling covers both reasoning and the short visible answer. Only the answer goes to Discord. The prepaid balance is separate from Jev's ledger. Failed or interrupted calls can cost credits even when no reply was delivered.

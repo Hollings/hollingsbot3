@@ -348,3 +348,102 @@ async def test_despawn_while_preparing_history_never_starts_a_paid_request(room,
     assert requests == []
     hook.send.assert_not_awaited()
     assert bot.spawns.active() == {123: 5}
+
+
+@pytest.fixture
+def cameo_env(monkeypatch):
+    monkeypatch.setenv("JEV_CAMEO_CHANNELS", "123,456")
+    for name in ("JEV_CAMEO_CHANCE", "RELIC_CAMEO_CHANNELS", "RELIC_CAMEO_CHANCE"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.usefixtures("cameo_env")
+async def test_relic_cameo_stays_for_two_human_turns(room, monkeypatch):
+    bot, _, ctx, hook, requests = room
+    assert bot.settings.cameo_channels == {123, 456}
+    assert bot.settings.cameo_chance == 0.01
+    monkeypatch.setattr(bot.rng, "random", lambda: 0.005)
+    msg, latest = incoming(ctx, 78)
+    assert await bot.receive_message(msg, incoming(ctx, 77)[1] + latest)
+    assert json.loads(requests[0].content)["messages"][1:] == [{"role": "user", "content": "hello 78"}]
+    hook.send.assert_awaited_once()
+    assert hook.send.await_args.kwargs["username"] == "Relic"
+    assert bot.spawned == {123: 1} and not bot.spawns.active()
+    monkeypatch.setattr(bot.rng, "random", lambda: 0.01)
+    assert await bot.receive_message(msg, latest) is None
+    other, history = incoming(ctx, 79)
+    other.webhook_id = 999
+    assert await bot.receive_message(other, history) is None
+    msg, followup = incoming(ctx, 80)
+    assert await bot.receive_message(msg, latest + followup)
+    assert json.loads(requests[1].content)["messages"][1:] == [{"role": "user", "content": "hello 78\nhello 80"}]
+    assert not bot.claims_channel(123) and not bot.spawns.active()
+    assert await bot.receive_message(*incoming(ctx, 82)) is None
+    assert len(requests) == hook.send.await_count == 2
+
+
+@pytest.mark.usefixtures("cameo_env")
+async def test_failed_cameo_opener_does_not_start_followups(room, monkeypatch):
+    bot, _, ctx, hook, requests = room
+    monkeypatch.setattr(bot.rng, "random", lambda: 0)
+    hook.send.side_effect = discord.Forbidden(MagicMock(status=403, reason="Forbidden"), "no")
+    assert await bot.receive_message(*incoming(ctx, 78)) is None
+    monkeypatch.setattr(bot.rng, "random", lambda: 1)
+    assert await bot.receive_message(*incoming(ctx, 79)) is None
+    assert len(requests) == 1 and not bot.spawned
+
+
+@pytest.mark.usefixtures("cameo_env")
+async def test_manual_spawn_replaces_cameo(room, monkeypatch):
+    bot, _, ctx, hook, _ = room
+    monkeypatch.setattr(bot.rng, "random", lambda: 0)
+    assert await bot.receive_message(*incoming(ctx, 76))
+    await bot.spawn(ctx, 5)
+    assert await bot.receive_message(*incoming(ctx, 78))
+    assert bot.spawned == bot.spawns.active() == {123: 4}
+    assert hook.send.await_count == 2
+
+
+@pytest.mark.usefixtures("cameo_env")
+async def test_relic_skips_bots_direct_replies_and_image_only_cameos(room, monkeypatch):
+    bot, _, ctx, hook, requests = room
+    monkeypatch.setattr(bot.rng, "random", lambda: 0)
+    msg, history = incoming(ctx, 78)
+    msg.webhook_id = 999
+    await bot.receive_message(msg, history)
+    msg.webhook_id = None
+    msg.reference = MagicMock()
+    msg.reference.resolved = MagicMock(spec=discord.Message)
+    msg.reference.resolved.author.bot = True
+    msg.reference.resolved.webhook_id = 999
+    await bot.receive_message(msg, history)
+    msg.reference = None
+    msg.content = ""
+    msg.attachments = [MagicMock()]
+    await bot.receive_message(msg, history)
+    assert not requests
+    hook.send.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("cameo_env")
+async def test_late_cameo_cannot_post_inside_a_new_visit(room, monkeypatch):
+    bot, _, ctx, hook, requests = room
+    monkeypatch.setattr(bot.rng, "random", lambda: 0)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def wait(*args):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(bot.typing_tracker, "wait_until_quiet", wait)
+    task = asyncio.create_task(bot.receive_message(*incoming(ctx, 76)))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    await bot.spawn(ctx, 2)
+    release.set()
+    assert await task is None
+    hook.send.assert_not_awaited()
+    assert bot.spawns.active() == {123: 2}
+    assert await bot.receive_message(*incoming(ctx, 78))
+    assert bot.spawns.active() == {123: 1}
+    assert len(requests) == 2
+    hook.send.assert_awaited_once()
